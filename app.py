@@ -1,684 +1,342 @@
 import asyncio
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-import math
+from dataclasses import dataclass
 import os
-from pathlib import Path
-import threading
-from typing import Any
-from zoneinfo import ZoneInfo
-
-import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
-
-BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-TWELVEDATA_API_KEY = os.environ["TWELVEDATA_API_KEY"].strip()
-
-HARARE_TZ = ZoneInfo("Africa/Harare")
-STATE_FILE = Path(__file__).with_name("mt5_state.json")
-
-DEFAULT_PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "EUR/JPY"]
-MT5_TIMEFRAMES = {
-    "5M": "5min",
-    "15M": "15min",
-    "30M": "30min",
-}
+import time
+import urllib.parse
+import urllib.request
+import numpy as np
+import pandas as pd
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        body = b"OK"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+# ==============================================================================
+# 1. INDICATOR ENGINE (EMA, RSI, ATR, ADX) - SIGNAL EVALUATION ONLY
+# ==============================================================================
+def compute_indicators(
+    df: pd.DataFrame,
+    ema_fast_period: int = 12,
+    ema_slow_period: int = 26,
+    rsi_period: int = 14,
+    atr_period: int = 14,
+    adx_period: int = 14,
+) -> pd.DataFrame:
+    """Attach EMA, RSI, ATR, and ADX columns to a normalized OHLC DataFrame."""
+    out = df.copy()
+    high = out["high"].astype(float)
+    low = out["low"].astype(float)
+    close = out["close"].astype(float)
 
-    def do_HEAD(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", "2")
-        self.end_headers()
+    out["ema_fast"] = close.ewm(span=ema_fast_period, adjust=False).mean()
+    out["ema_slow"] = close.ewm(span=ema_slow_period, adjust=False).mean()
 
-    def log_message(self, format: str, *args: Any) -> None:
-        return
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / rsi_period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / rsi_period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    out["rsi"] = 100.0 - (100.0 / (1.0 + rs))
+    out.loc[avg_loss == 0.0, "rsi"] = 100.0
 
-
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    print(f"Health server listening on 0.0.0.0:{port}")
-
-
-def normalize_symbol(raw: str) -> str:
-    cleaned = " ".join(raw.strip().upper().split())
-    if not cleaned or len(cleaned) > 25:
-        return ""
-    for ch in cleaned:
-        if not (ch.isalnum() or ch in ("/", "-", ".", "_", ":")):
-            return ""
-    if "/" not in cleaned and len(cleaned) == 6 and cleaned.isalpha():
-        cleaned = f"{cleaned[:3]}/{cleaned[3:]}"
-    return cleaned
-
-
-def load_state() -> dict[str, Any]:
-    default_state: dict[str, Any] = {
-        "timeframe": "15M",
-        "running": False,
-        "pairs": list(DEFAULT_PAIRS),
-        "wins": 0,
-        "losses": 0,
-        "history": [],
-        "active_signal": None,
-    }
-    if STATE_FILE.exists():
-        try:
-            saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                default_state.update(saved)
-        except Exception:
-            pass
-
-    if str(default_state.get("timeframe", "")).upper() not in MT5_TIMEFRAMES:
-        default_state["timeframe"] = "15M"
-
-    clean_pairs: list[str] = []
-    raw_pairs = default_state.get("pairs")
-    if isinstance(raw_pairs, list):
-        for item in raw_pairs:
-            norm = normalize_symbol(str(item))
-            if norm and norm not in clean_pairs:
-                clean_pairs.append(norm)
-    default_state["pairs"] = clean_pairs if clean_pairs else list(DEFAULT_PAIRS)
-    return default_state
-
-
-def save_state(state: dict[str, Any]) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-
-STATE = load_state()
-PENDING_ADD_PAIR: dict[int, bool] = {}
-
-
-def active_tf_label() -> str:
-    lbl = str(STATE.get("timeframe") or "15M").upper()
-    return lbl if lbl in MT5_TIMEFRAMES else "15M"
-
-
-def active_td_interval() -> str:
-    return MT5_TIMEFRAMES[active_tf_label()]
-
-
-def get_pairs() -> list[str]:
-    pairs = STATE.get("pairs")
-    if isinstance(pairs, list) and pairs:
-        return [str(p) for p in pairs]
-    return list(DEFAULT_PAIRS)
-
-
-def price_decimals(symbol: str, sample_price: float = 0.0) -> int:
-    sym = symbol.upper()
-    if "/" in sym:
-        base, quote = sym.split("/", 1)
-        if quote == "JPY" or base in ("XAU", "XAG", "XPT", "XPD", "WTI", "BRENT"):
-            return 2
-        if sample_price >= 100.0:
-            return 2
-        if sample_price >= 10.0:
-            return 3
-        return 5
-    return 2
-
-
-def main_keyboard() -> InlineKeyboardMarkup:
-    tf = active_tf_label()
-    tf_row = [
-        InlineKeyboardButton(("✅ 5M" if tf == "5M" else "5M"), callback_data="mt5_tf:5M"),
-        InlineKeyboardButton(("✅ 15M" if tf == "15M" else "15M"), callback_data="mt5_tf:15M"),
-        InlineKeyboardButton(("✅ 30M" if tf == "30M" else "30M"), callback_data="mt5_tf:30M"),
-    ]
-    return InlineKeyboardMarkup(
+    prev_close = close.shift(1)
+    tr = pd.concat(
         [
-            [InlineKeyboardButton(f"Scan Signal ({tf})", callback_data="mt5_scan")],
-            tf_row,
-            [
-                InlineKeyboardButton("Add Pair", callback_data="mt5_addpair_prompt"),
-                InlineKeyboardButton("Pairs List", callback_data="mt5_pairs"),
-            ],
-            [
-                InlineKeyboardButton("Recent Activity", callback_data="mt5_activity"),
-                InlineKeyboardButton("Signal Log", callback_data="mt5_log"),
-            ],
-            [
-                InlineKeyboardButton("Stop", callback_data="mt5_stop"),
-                InlineKeyboardButton("Reset", callback_data="mt5_reset"),
-            ],
-        ]
-    )
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["atr"] = tr.ewm(alpha=1.0 / atr_period, adjust=False).mean()
+
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = np.where((up_move > down_move) & (up_move > 0.0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0.0), down_move, 0.0)
+
+    atr_smooth = tr.ewm(alpha=1.0 / adx_period, adjust=False).mean().replace(0.0, np.nan)
+    plus_di = 100.0 * pd.Series(plus_dm, index=out.index).ewm(alpha=1.0 / adx_period, adjust=False).mean() / atr_smooth
+    minus_di = 100.0 * pd.Series(minus_dm, index=out.index).ewm(alpha=1.0 / adx_period, adjust=False).mean() / atr_smooth
+
+    di_sum = (plus_di + minus_di).replace(0.0, np.nan)
+    dx = 100.0 * (plus_di - minus_di).abs() / di_sum
+    out["plus_di"] = plus_di
+    out["minus_di"] = minus_di
+    out["adx"] = dx.ewm(alpha=1.0 / adx_period, adjust=False).mean()
+
+    return out
 
 
-def outcome_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Win", callback_data="mt5_win"),
-                InlineKeyboardButton("Loss", callback_data="mt5_loss"),
-            ],
-            [
-                InlineKeyboardButton("Stop", callback_data="mt5_stop"),
-                InlineKeyboardButton("Next", callback_data="mt5_next"),
-            ],
-        ]
-    )
-
-
-def fetch_candles_with_status(
-    symbol: str, interval: str, outputsize: int = 60
-) -> tuple[list[dict[str, Any]], str]:
-    try:
-        resp = requests.get(
-            "https://api.twelvedata.com/time_series",
-            params={
-                "symbol": symbol,
-                "interval": interval,
-                "outputsize": outputsize,
-                "apikey": TWELVEDATA_API_KEY,
-            },
-            timeout=15,
-        )
-        data = resp.json()
-    except Exception as exc:
-        return [], f"Request error: {exc}"
-
-    if not isinstance(data, dict):
-        return [], "Unexpected API response format."
-
-    if data.get("status") == "error" or ("code" in data and "values" not in data):
-        msg = str(data.get("message") or "API returned an error.")
-        return [], msg
-
-    values = data.get("values")
-    if not isinstance(values, list) or len(values) < 25:
-        return [], "Not enough candle bars returned for this symbol."
-
-    bars: list[dict[str, Any]] = []
-    for row in reversed(values):
-        try:
-            bars.append(
-                {
-                    "datetime": str(row["datetime"]),
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                }
-            )
-        except (KeyError, TypeError, ValueError):
-            continue
-
-    if len(bars) < 25:
-        return [], "Not enough valid OHLC candles returned."
-    return bars, "OK"
-
-
-def fetch_candles(symbol: str, interval: str, outputsize: int = 60) -> list[dict[str, Any]]:
-    bars, _ = fetch_candles_with_status(symbol, interval, outputsize)
-    return bars
-
-
-def calc_ema(values: list[float], period: int) -> float:
-    k = 2.0 / (period + 1)
-    ema = sum(values[:period]) / period
-    for v in values[period:]:
-        ema = v * k + ema * (1.0 - k)
-    return ema
-
-
-def calc_rsi(closes: list[float], period: int = 14) -> float:
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0.0))
-        losses.append(max(-diff, 0.0))
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def calc_atr_adx(bars: list[dict[str, Any]], period: int = 14) -> tuple[float, float]:
-    trs, plus_dm, minus_dm = [], [], []
-    for i in range(1, len(bars)):
-        h, l, pc = bars[i]["high"], bars[i]["low"], bars[i - 1]["close"]
-        ph, pl = bars[i - 1]["high"], bars[i - 1]["low"]
-        tr = max(h - l, abs(h - pc), abs(l - pc))
-        up = h - ph
-        dn = pl - l
-        trs.append(tr)
-        plus_dm.append(up if (up > dn and up > 0) else 0.0)
-        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
-
-    atr = sum(trs[-period:]) / period
-    if atr <= 0:
-        return 0.0, 0.0
-    pdi = 100.0 * (sum(plus_dm[-period:]) / period) / atr
-    mdi = 100.0 * (sum(minus_dm[-period:]) / period) / atr
-    denom = pdi + mdi
-    adx = (100.0 * abs(pdi - mdi) / denom) if denom > 0 else 0.0
-    return atr, adx
-
-
-def evaluate_pair(pair: str, bars: list[dict[str, Any]], tf_label: str) -> dict[str, Any] | None:
-    closed = bars[:-1] if len(bars) > 35 else bars
-    if len(closed) < 25:
+def evaluate_signal(
+    df: pd.DataFrame,
+    adx_threshold: float = 24.0,
+    rsi_buy_max: float = 70.0,
+    rsi_sell_min: float = 30.0,
+) -> dict | None:
+    """Evaluate latest candle for BUY/SELL signal when ADX >= adx_threshold."""
+    min_bars = 40
+    if df is None or len(df) < min_bars:
         return None
 
-    closes = [b["close"] for b in closed]
-    highs = [b["high"] for b in closed]
-    lows = [b["low"] for b in closed]
+    ind = compute_indicators(df)
+    latest = ind.iloc[-1]
 
-    ema_fast = calc_ema(closes, 9)
-    ema_slow = calc_ema(closes, 21)
-    rsi_val = calc_rsi(closes, 14)
-
-    bb_slice = closes[-20:]
-    bb_mid = sum(bb_slice) / len(bb_slice)
-    bb_std = math.sqrt(sum((x - bb_mid) ** 2 for x in bb_slice) / len(bb_slice))
-    bb_lower = bb_mid - 2.0 * bb_std
-    bb_upper = bb_mid + 2.0 * bb_std
-
-    atr_val, adx_val = calc_atr_adx(closed, 14)
-    if atr_val <= 0:
+    if pd.isna(latest["adx"]) or pd.isna(latest["rsi"]) or pd.isna(latest["ema_fast"]) or pd.isna(latest["ema_slow"]):
         return None
 
-    recent_ranges = [(h - l) for h, l in zip(highs[-15:], lows[-15:]) if (h - l) > 0]
-    avg_range = (sum(recent_ranges) / len(recent_ranges)) if recent_ranges else atr_val
-    atr_ratio = (atr_val / avg_range) if avg_range > 0 else 1.0
+    if float(latest["adx"]) < adx_threshold:
+        return None
 
-    range_high = max(highs[-15:-1])
-    range_low = min(lows[-15:-1])
+    direction = None
+    if latest["ema_fast"] > latest["ema_slow"] and latest["rsi"] < rsi_buy_max:
+        direction = "BUY"
+    elif latest["ema_fast"] < latest["ema_slow"] and latest["rsi"] > rsi_sell_min:
+        direction = "SELL"
 
-    last_bar = closed[-1]
-    prev_bar = closed[-2]
-    c_open = last_bar["open"]
-    c_close = last_bar["close"]
-    body = abs(c_close - c_open)
-
-    is_bull = c_close > c_open
-    is_bear = c_close < c_open
-    atr_impulse = body >= (atr_val * 0.65)
-    bull_breakout = prev_bar["close"] <= range_high and c_close > range_high
-    bear_breakout = prev_bar["close"] >= range_low and c_close < range_low
-
-    bull_overext = c_close > bb_upper + 0.5 * max(bb_std, 1e-9)
-    bear_overext = c_close < bb_lower - 0.5 * max(bb_std, 1e-9)
-
-    buy_pts = 0
-    if ema_fast > ema_slow:
-        buy_pts += 1
-    if 40.0 <= rsi_val <= 58.0:
-        buy_pts += 1
-    if (is_bull and atr_impulse) or bull_breakout or (bb_lower <= c_close <= bb_mid):
-        buy_pts += 1
-    if adx_val >= 24.0 and not bull_overext:
-        buy_pts += 1
-
-    sell_pts = 0
-    if ema_fast < ema_slow:
-        sell_pts += 1
-    if 42.0 <= rsi_val <= 65.0:
-        sell_pts += 1
-    if (is_bear and atr_impulse) or bear_breakout or (bb_mid <= c_close <= bb_upper):
-        sell_pts += 1
-    if adx_val >= 24.0 and not bear_overext:
-        sell_pts += 1
-
-    if buy_pts >= 3 and buy_pts > sell_pts:
-        side = "BUY"
-        score = buy_pts
-        entry_px = c_close
-        sl_px = entry_px - 1.5 * atr_val
-        tp1_px = entry_px + 1.5 * atr_val
-        tp2_px = entry_px + 2.5 * atr_val
-    elif sell_pts >= 3 and sell_pts > buy_pts:
-        side = "SELL"
-        score = sell_pts
-        entry_px = c_close
-        sl_px = entry_px + 1.5 * atr_val
-        tp1_px = entry_px - 1.5 * atr_val
-        tp2_px = entry_px - 2.5 * atr_val
-    else:
+    if direction is None:
         return None
 
     return {
-        "pair": pair,
-        "side": side,
-        "timeframe": tf_label,
-        "score": score,
-        "adx": adx_val,
-        "atr_ratio": atr_ratio,
-        "entry_price": entry_px,
-        "sl_price": sl_px,
-        "tp1_price": tp1_px,
-        "tp2_price": tp2_px,
-        "bar_datetime": last_bar["datetime"],
-        "bar_open": c_open,
-        "bar_close": c_close,
+        "signal": direction,
+        "close": float(latest["close"]),
+        "ema_fast": float(latest["ema_fast"]),
+        "ema_slow": float(latest["ema_slow"]),
+        "rsi": float(latest["rsi"]),
+        "atr": float(latest["atr"]),
+        "adx": float(latest["adx"]),
+        "timestamp": int(latest["timestamp"]),
     }
 
 
-def format_signal_message(sig: dict[str, Any], entry_dt: datetime) -> str:
-    pair = str(sig["pair"])
-    side = str(sig["side"]).upper()
-    tf_label = str(sig["timeframe"]).upper()
-    side_emoji = "🟢" if side == "BUY" else "🔴"
-    entry_str = entry_dt.strftime("%H:%M")
+# ==============================================================================
+# 2. QUOTEX GALE RECOVERY TRACKER (SIGNAL-ONLY PLANNING)
+# ==============================================================================
+@dataclass
+class GaleTracker:
+    """
+    Tracks notional Gale progression for Quotex signals only.
+    Does NOT execute orders; calculates recommended step & recovery size.
+    """
+    enabled: bool
+    base_unit: float = 1.0
+    multiplier: float = 2.0
+    max_steps: int = 2
+    current_step: int = 0
+    accumulated_loss: float = 0.0
 
-    entry_px = float(sig["entry_price"])
-    sl_px = float(sig["sl_price"])
-    tp1_px = float(sig["tp1_price"])
-    tp2_px = float(sig["tp2_price"])
-    bar_open = float(sig["bar_open"])
-    bar_close = float(sig["bar_close"])
-    decimals = price_decimals(pair, entry_px)
+    def next_stake(self) -> float:
+        if not self.enabled:
+            return self.base_unit
+        return round(self.base_unit * (self.multiplier ** self.current_step), 4)
 
-    return (
-        f"📈 *{pair}* [MT5 {tf_label}] | *{entry_str} CAT* | *{side}* {side_emoji}\n\n"
-        f"🎯 *Entry:* `{entry_px:.{decimals}f}`\n"
-        f"🛑 *SL:* `{sl_px:.{decimals}f}`\n"
-        f"✅ *TP1:* `{tp1_px:.{decimals}f}`  |  🚀 *TP2:* `{tp2_px:.{decimals}f}`\n\n"
-        f"💯 *SCORE {sig['score']}/4* ¦ *ADX {sig['adx']:.1f}* ¦ *ATRx {sig['atr_ratio']:.2f}*\n"
-        f"——————————————————\n"
-        f"🕯️ Last Closed {tf_label} ({sig['bar_datetime']}): O={bar_open:.{decimals}f} | C={bar_close:.{decimals}f}"
-    )
+    def step_label(self) -> str:
+        if not self.enabled:
+            return "OFF"
+        return "BASE" if self.current_step == 0 else f"GALE-{self.current_step}"
 
-
-async def add_symbol_for_user(update: Update, raw_symbol: str) -> None:
-    symbol = normalize_symbol(raw_symbol)
-    if not symbol:
-        await update.message.reply_text(
-            "⚠️ Please enter a valid symbol (e.g. `BTC/USD`, `AAPL`, `XAG/AUD`, `EUR/USD`).",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    current_pairs = get_pairs()
-    if symbol in current_pairs:
-        await update.message.reply_text(
-            f"ℹ️ *{symbol}* is already in your watchlist.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    status_msg = await update.message.reply_text(
-        f"🔎 Verifying *{symbol}* on Twelve Data...",
-        parse_mode="Markdown",
-    )
-    bars, status = await asyncio.to_thread(
-        fetch_candles_with_status, symbol, active_td_interval(), 35
-    )
-    if not bars:
-        await status_msg.edit_text(
-            f"❌ Could not add *{symbol}*.\nReason: `{status}`\nCheck the exact Twelve Data symbol format and try again.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    current_pairs.append(symbol)
-    STATE["pairs"] = current_pairs
-    save_state(STATE)
-
-    await status_msg.edit_text(
-        f"✅ Added *{symbol}* to your watchlist (*{len(current_pairs)}* active symbols).",
-        parse_mode="Markdown",
-        reply_markup=main_keyboard(),
-    )
-
-
-async def scan_best_setup() -> dict[str, Any] | None:
-    tf_label = active_tf_label()
-    interval = active_td_interval()
-    candidates = []
-    for pair in get_pairs():
-        bars = await asyncio.to_thread(fetch_candles, pair, interval, 60)
-        sig = evaluate_pair(pair, bars, tf_label)
-        if sig:
-            candidates.append(sig)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda s: (s["score"], s["adx"]), reverse=True)
-    return candidates[0]
-
-
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    STATE["running"] = True
-    save_state(STATE)
-    pairs_text = ", ".join(f"`{p}`" for p in get_pairs())
-    await update.message.reply_text(
-        f"📊 *MT5 Signal Scanner Ready*\n"
-        f"Timeframe: *{active_tf_label()}* (`{active_td_interval()}`)\n"
-        f"Watchlist ({len(get_pairs())}): {pairs_text}\n\n"
-        f"Use `/addpair SYMBOL` or tap *Add Pair* to add currencies, commodities, stocks, or crypto.",
-        parse_mode="Markdown",
-        reply_markup=main_keyboard(),
-    )
-
-
-async def addpair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not context.args:
-        user_id = update.effective_user.id if update.effective_user else 0
-        if user_id:
-            PENDING_ADD_PAIR[user_id] = True
-        await update.message.reply_text(
-            "➕ Send the symbol you want to add (currency, commodity, stock, or crypto)—for example `BTC/USD`, `AAPL`, `XAG/AUD`, or `AUD/USD`.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    raw = " ".join(context.args)
-    await add_symbol_for_user(update, raw)
-
-
-async def removepair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not context.args:
-        await update.message.reply_text(
-            "Usage: `/removepair SYMBOL` (e.g., `/removepair BTC/USD`).",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    symbol = normalize_symbol(" ".join(context.args))
-    current_pairs = get_pairs()
-    if symbol not in current_pairs:
-        await update.message.reply_text(
-            f"⚠️ *{symbol}* is not in your current watchlist.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    if len(current_pairs) <= 1:
-        await update.message.reply_text(
-            "⚠️ Keep at least one symbol in your watchlist.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-        return
-
-    current_pairs.remove(symbol)
-    STATE["pairs"] = current_pairs
-    save_state(STATE)
-    await update.message.reply_text(
-        f"🗑️ Removed *{symbol}* from your watchlist.",
-        parse_mode="Markdown",
-        reply_markup=main_keyboard(),
-    )
-
-
-async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
-        return
-    user_id = update.effective_user.id if update.effective_user else 0
-    if user_id and PENDING_ADD_PAIR.get(user_id):
-        PENDING_ADD_PAIR[user_id] = False
-        await add_symbol_for_user(update, update.message.text)
-
-
-async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    data = query.data or ""
-
-    if data == "mt5_addpair_prompt":
-        user_id = update.effective_user.id if update.effective_user else 0
-        if user_id:
-            PENDING_ADD_PAIR[user_id] = True
-        await query.message.reply_text(
-            "➕ *Add Pair / Asset*\nReply with any symbol supported by Twelve Data:\n"
-            "• *Currencies:* `AUD/USD`, `USD/CHF`\n"
-            "• *Commodities:* `XAU/USD`, `XAG/AUD`\n"
-            "• *Stocks:* `AAPL`, `TSLA`, `MSFT`\n"
-            "• *Crypto:* `BTC/USD`, `ETH/USD`\n\n"
-            "Or run `/addpair SYMBOL` anytime.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data == "mt5_pairs":
-        pairs_list = "\n".join(f"• `{p}`" for p in get_pairs())
-        await query.message.reply_text(
-            f"📋 *Active Watchlist ({len(get_pairs())})*\n{pairs_list}\n\n"
-            f"Add with `/addpair SYMBOL` or remove with `/removepair SYMBOL`.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data.startswith("mt5_tf:"):
-        chosen = data.split(":", 1)[1].upper()
-        if chosen in MT5_TIMEFRAMES:
-            STATE["timeframe"] = chosen
-            save_state(STATE)
-            try:
-                await query.edit_message_reply_markup(reply_markup=main_keyboard())
-            except Exception:
-                await query.message.reply_text(
-                    f"⏱️ Active timeframe set to *{chosen}* (`{MT5_TIMEFRAMES[chosen]}`).",
-                    parse_mode="Markdown",
-                    reply_markup=main_keyboard(),
-                )
-
-    elif data in ("mt5_scan", "mt5_next"):
-        now_cat = datetime.now(HARARE_TZ)
-        sig = await scan_best_setup()
-        if not sig:
-            await query.message.reply_text(
-                f"🔍 No qualifying setup on *{active_tf_label()}* at {now_cat.strftime('%H:%M')} CAT (ADX >= 24 filter active).",
-                parse_mode="Markdown",
-                reply_markup=main_keyboard(),
-            )
+    def record_outcome(self, outcome: str | None) -> None:
+        """
+        Update step state when an outcome ('WIN' or 'LOSS') is supplied.
+        Resets on WIN or when max_steps is reached after a LOSS.
+        """
+        if not self.enabled or not outcome:
             return
-        sig["entry_time_str"] = now_cat.strftime("%H:%M")
-        STATE["active_signal"] = sig
-        save_state(STATE)
-        await query.message.reply_text(
-            format_signal_message(sig, now_cat),
-            parse_mode="Markdown",
-            reply_markup=outcome_keyboard(),
+        mode = outcome.strip().upper()
+        if mode == "WIN":
+            self.current_step = 0
+            self.accumulated_loss = 0.0
+        elif mode == "LOSS":
+            self.accumulated_loss = round(self.accumulated_loss + self.next_stake(), 4)
+            if self.current_step < self.max_steps:
+                self.current_step += 1
+            else:
+                # Cap reached: reset cycle so progression stays bounded
+                self.current_step = 0
+                self.accumulated_loss = 0.0
+
+
+# ==============================================================================
+# 3. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. EXNESS MT5)
+# ==============================================================================
+def normalize_candles(rows: list[dict]) -> pd.DataFrame:
+    cols = ["timestamp", "open", "high", "low", "close"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(rows)[cols].copy()
+    df["timestamp"] = df["timestamp"].astype(int)
+    for c in ["open", "high", "low", "close"]:
+        df[c] = df[c].astype(float)
+    df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+    return df
+
+
+async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) -> list[dict]:
+    """
+    Connect your Quotex PDF wrapper here using `ssid` (from QUOTEX_SSID).
+    Read-only candle fetch—no trade/order methods.
+    """
+    raise NotImplementedError(
+        "Plug your Quotex wrapper's candle-fetch method here using `ssid`, `asset`, `period`, and `count`."
+    )
+
+
+def get_quotex_candles(asset: str, period: int = 60, count: int = 120) -> pd.DataFrame:
+    ssid = os.environ.get("QUOTEX_SSID", "").strip()
+    if not ssid:
+        raise RuntimeError("QUOTEX_SSID environment variable is missing.")
+    rows = asyncio.run(_fetch_quotex_async(asset=asset, period=period, count=count, ssid=ssid))
+    return normalize_candles(rows)
+
+
+def _mt5_timeframe_from_seconds(seconds: int):
+    import MetaTrader5 as mt5
+
+    mapping = {
+        60: mt5.TIMEFRAME_M1,
+        300: mt5.TIMEFRAME_M5,
+        900: mt5.TIMEFRAME_M15,
+        1800: mt5.TIMEFRAME_M30,
+        3600: mt5.TIMEFRAME_H1,
+        14400: mt5.TIMEFRAME_H4,
+        86400: mt5.TIMEFRAME_D1,
+    }
+    if seconds not in mapping:
+        raise ValueError(f"Unsupported MT5 timeframe seconds: {seconds}")
+    return mapping[seconds]
+
+
+def get_exness_mt5_candles(symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
+    """Read historical candles from MetaTrader 5 (Exness) without placing trades."""
+    import MetaTrader5 as mt5
+
+    tf = _mt5_timeframe_from_seconds(period_seconds)
+    if not mt5.initialize():
+        raise RuntimeError(f"MT5 initialize() failed: {mt5.last_error()}")
+    try:
+        rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
+        if rates is None or len(rates) == 0:
+            return normalize_candles([])
+        rows = [
+            {
+                "timestamp": int(r["time"]),
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+            }
+            for r in rates
+        ]
+        return normalize_candles(rows)
+    finally:
+        mt5.shutdown()
+
+
+def fetch_candles(broker: str, symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
+    choice = broker.strip().lower()
+    if choice == "quotex":
+        return get_quotex_candles(asset=symbol, period=period_seconds, count=count)
+    if choice == "mt5":
+        return get_exness_mt5_candles(symbol=symbol, period_seconds=period_seconds, count=count)
+    raise ValueError(f"Unsupported BROKER '{broker}'. Choose 'quotex' or 'mt5'.")
+
+
+# ==============================================================================
+# 4. SIGNAL-ONLY ALERT DISPATCH (CONSOLE + OPTIONAL TELEGRAM)
+# ==============================================================================
+def send_alert(broker: str, symbol: str, sig: dict, gale: GaleTracker) -> None:
+    gale_line = ""
+    if broker.lower() == "quotex" and gale.enabled:
+        gale_line = (
+            f"\nGale Mode: {gale.step_label()} (step {gale.current_step}/{gale.max_steps}) | "
+            f"Notional Stake: {gale.next_stake()} | Prior Loss Pool: {gale.accumulated_loss}"
         )
 
-    elif data in ("mt5_win", "mt5_loss"):
-        outcome = "WIN" if data == "mt5_win" else "LOSS"
-        if outcome == "WIN":
-            STATE["wins"] = int(STATE.get("wins", 0)) + 1
-        else:
-            STATE["losses"] = int(STATE.get("losses", 0)) + 1
+    msg = (
+        f"[SIGNAL-ONLY | {broker.upper()}] {symbol} -> {sig['signal']}\n"
+        f"Close: {sig['close']:.5f} | EMA Fast/Slow: {sig['ema_fast']:.5f}/{sig['ema_slow']:.5f}\n"
+        f"RSI: {sig['rsi']:.2f} | ATR: {sig['atr']:.5f} | ADX: {sig['adx']:.2f}"
+        f"{gale_line}"
+    )
+    print(msg, flush=True)
 
-        active = STATE.get("active_signal")
-        if active:
-            entry = f"{active.get('entry_time_str', '')} CAT | {active.get('pair')} [{active.get('timeframe')}] {active.get('side')} -> {outcome}"
-            hist = list(STATE.get("history") or [])
-            hist.append(entry)
-            STATE["history"] = hist[-25:]
-        STATE["active_signal"] = None
-        save_state(STATE)
-
-        await query.message.reply_text(
-            f"📌 Recorded *{outcome}* | Total: *{STATE['wins']}W - {STATE['losses']}L*",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data == "mt5_activity":
-        w, l = int(STATE.get("wins", 0)), int(STATE.get("losses", 0))
-        total = w + l
-        wr = (w / total * 100.0) if total > 0 else 0.0
-        await query.message.reply_text(
-            f"📈 *Session Stats*\nTimeframe: *{active_tf_label()}*\nWins: *{w}* | Losses: *{l}* | Win Rate: *{wr:.1f}%*",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data == "mt5_log":
-        hist = list(STATE.get("history") or [])
-        body = "\n".join(f"• {row}" for row in hist[-10:]) if hist else "No closed trades logged yet."
-        await query.message.reply_text(
-            f"🗒️ *Recent Signal Log*\n{body}",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data == "mt5_stop":
-        STATE["running"] = False
-        STATE["active_signal"] = None
-        save_state(STATE)
-        await query.message.reply_text(
-            "⏸️ Scanner paused. Tap Reset or Scan Signal to resume.",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data == "mt5_reset":
-        STATE["running"] = True
-        STATE["active_signal"] = None
-        save_state(STATE)
-        await query.message.reply_text(
-            f"🔄 Scanner reset and ready on *{active_tf_label()}*.",
-            parse_mode="Markdown",
-            reply_markup=main_keyboard(),
-        )
+    bot_token = os.environ.get("BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if bot_token and chat_id:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+        except Exception as exc:
+            print(f"[WARN] Telegram alert failed: {exc}", flush=True)
 
 
-def main() -> None:
-    start_health_server()
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("addpair", addpair_cmd))
-    app.add_handler(CommandHandler("removepair", removepair_cmd))
-    app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
-    print("MT5 Signal Bot polling started...")
-    app.run_polling(drop_pending_updates=True)
+# ==============================================================================
+# 5. BROKER SELECTION FOR TESTING & MAIN LOOP
+# ==============================================================================
+def select_broker_for_testing() -> str:
+    env_broker = os.environ.get("BROKER", "").strip().lower()
+    if env_broker in {"quotex", "mt5"}:
+        return env_broker
+
+    if os.isatty(0):
+        choice = input("Select broker for testing [quotex / mt5] (default: quotex): ").strip().lower()
+        if choice in {"quotex", "mt5"}:
+            return choice
+
+    return "quotex"
+
+
+def run_loop(
+    broker: str,
+    symbol: str,
+    period_seconds: int = 60,
+    poll_interval: int = 30,
+    adx_threshold: float = 24.0,
+    gale: GaleTracker | None = None,
+) -> None:
+    active_gale = gale or GaleTracker(enabled=(broker.lower() == "quotex"))
+    last_alerted_ts: int | None = None
+    print(
+        f"Starting signal-only monitor | broker={broker} | symbol={symbol} | "
+        f"ADX>={adx_threshold} | quotex_gale={active_gale.enabled}",
+        flush=True,
+    )
+
+    while True:
+        try:
+            df = fetch_candles(broker=broker, symbol=symbol, period_seconds=period_seconds, count=120)
+            sig = evaluate_signal(df, adx_threshold=adx_threshold)
+            if sig and sig["timestamp"] != last_alerted_ts:
+                send_alert(broker=broker, symbol=symbol, sig=sig, gale=active_gale)
+                last_alerted_ts = sig["timestamp"]
+        except Exception as exc:
+            print(f"[ERROR] Cycle failed for {broker}/{symbol}: {type(exc).__name__}: {exc}", flush=True)
+
+        time.sleep(poll_interval)
 
 
 if __name__ == "__main__":
-    main()
+    chosen_broker = select_broker_for_testing()
+    test_symbol = os.environ.get("SYMBOL", "EURUSD_otc" if chosen_broker == "quotex" else "EURUSD").strip()
+    timeframe_sec = int(os.environ.get("TIMEFRAME_SEC", "60"))
+    poll_sec = int(os.environ.get("POLL_INTERVAL", "30"))
+    min_adx = float(os.environ.get("ADX_THRESHOLD", "24.0"))
+
+    quotex_gale = GaleTracker(
+        enabled=(chosen_broker == "quotex"),
+        base_unit=float(os.environ.get("GALE_BASE_UNIT", "1.0")),
+        multiplier=float(os.environ.get("GALE_MULTIPLIER", "2.0")),
+        max_steps=int(os.environ.get("GALE_MAX_STEPS", "2")),
+    )
+
+    run_loop(
+        broker=chosen_broker,
+        symbol=test_symbol,
+        period_seconds=timeframe_sec,
+        poll_interval=poll_sec,
+        adx_threshold=min_adx,
+        gale=quotex_gale,
+    )
  
