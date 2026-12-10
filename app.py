@@ -1,6 +1,7 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import threading
 import time
@@ -21,6 +22,7 @@ def compute_indicators(
     atr_period: int = 14,
     adx_period: int = 14,
 ) -> pd.DataFrame:
+    """Attach EMA, RSI, ATR, and ADX columns to a normalized OHLC DataFrame."""
     out = df.copy()
     high = out["high"].astype(float)
     low = out["low"].astype(float)
@@ -74,6 +76,7 @@ def evaluate_signal(
     rsi_buy_max: float = 70.0,
     rsi_sell_min: float = 30.0,
 ) -> dict | None:
+    """Evaluate latest candle for BUY/SELL signal when ADX >= adx_threshold."""
     min_bars = 40
     if df is None or len(df) < min_bars:
         return None
@@ -81,7 +84,12 @@ def evaluate_signal(
     ind = compute_indicators(df)
     latest = ind.iloc[-1]
 
-    if pd.isna(latest["adx"]) or pd.isna(latest["rsi"]) or pd.isna(latest["ema_fast"]) or pd.isna(latest["ema_slow"]):
+    if (
+        pd.isna(latest["adx"])
+        or pd.isna(latest["rsi"])
+        or pd.isna(latest["ema_fast"])
+        or pd.isna(latest["ema_slow"])
+    ):
         return None
 
     if float(latest["adx"]) < adx_threshold:
@@ -113,6 +121,11 @@ def evaluate_signal(
 # ==============================================================================
 @dataclass
 class GaleTracker:
+    """
+    Tracks notional Gale progression for Quotex signals only.
+    Never places orders; calculates recommended step & recovery math.
+    """
+
     enabled: bool
     base_unit: float = 1.0
     multiplier: float = 2.0
@@ -130,24 +143,69 @@ class GaleTracker:
             return "OFF"
         return "BASE" if self.current_step == 0 else f"GALE-{self.current_step}"
 
-    def record_outcome(self, outcome: str | None) -> None:
-        if not self.enabled or not outcome:
-            return
+    def record_outcome(self, outcome: str | None) -> str:
+        if not self.enabled:
+            return "Gale tracking is disabled (only active for quotex)."
+        if not outcome:
+            return f"State: {self.step_label()}, next stake={self.next_stake()}, loss_pool={self.accumulated_loss}"
         mode = outcome.strip().upper()
         if mode == "WIN":
             self.current_step = 0
             self.accumulated_loss = 0.0
-        elif mode == "LOSS":
+            return "Recorded WIN -> reset to BASE (step 0)."
+        if mode == "LOSS":
             self.accumulated_loss = round(self.accumulated_loss + self.next_stake(), 4)
             if self.current_step < self.max_steps:
                 self.current_step += 1
-            else:
-                self.current_step = 0
-                self.accumulated_loss = 0.0
+                return f"Recorded LOSS -> advanced to {self.step_label()} (next stake={self.next_stake()})."
+            self.current_step = 0
+            self.accumulated_loss = 0.0
+            return "Recorded LOSS at max_steps -> reset cycle to BASE (step 0)."
+        return "Use 'WIN' or 'LOSS'."
 
 
 # ==============================================================================
-# 3. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. EXNESS MT5)
+# 3. THREAD-SAFE WATCHLIST & STATE REGISTRY (/addpair SUPPORT)
+# ==============================================================================
+@dataclass
+class BotState:
+    broker: str
+    symbols: list[str] = field(default_factory=list)
+    period_seconds: int = 60
+    poll_interval: int = 30
+    adx_threshold: float = 24.0
+    gale: GaleTracker = field(default_factory=lambda: GaleTracker(enabled=True))
+    last_alerted_ts: dict[str, int] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def add_pair(self, symbol: str) -> tuple[bool, str]:
+        cleaned = (symbol or "").strip()
+        if not cleaned:
+            return False, "Provide a valid symbol, e.g. /addpair EURUSD_otc"
+        with self.lock:
+            existing_upper = {s.upper() for s in self.symbols}
+            if cleaned.upper() in existing_upper:
+                return False, f"{cleaned} is already in the watch list."
+            self.symbols.append(cleaned)
+            return True, f"Added {cleaned}. Active pairs: {', '.join(self.symbols)}"
+
+    def remove_pair(self, symbol: str) -> tuple[bool, str]:
+        cleaned = (symbol or "").strip()
+        with self.lock:
+            for idx, existing in enumerate(self.symbols):
+                if existing.upper() == cleaned.upper():
+                    removed = self.symbols.pop(idx)
+                    self.last_alerted_ts.pop(removed, None)
+                    return True, f"Removed {removed}. Active pairs: {', '.join(self.symbols) or '(none)'}"
+            return False, f"{cleaned} was not in the watch list."
+
+    def get_symbols(self) -> list[str]:
+        with self.lock:
+            return list(self.symbols)
+
+
+# ==============================================================================
+# 4. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. EXNESS MT5)
 # ==============================================================================
 def normalize_candles(rows: list[dict]) -> pd.DataFrame:
     cols = ["timestamp", "open", "high", "low", "close"]
@@ -229,6 +287,7 @@ def _mt5_timeframe_from_seconds(seconds: int):
 
 
 def get_exness_mt5_candles(symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
+    """Read historical candles from MetaTrader 5 (Exness) without placing trades."""
     import MetaTrader5 as mt5
 
     tf = _mt5_timeframe_from_seconds(period_seconds)
@@ -263,8 +322,23 @@ def fetch_candles(broker: str, symbol: str, period_seconds: int = 60, count: int
 
 
 # ==============================================================================
-# 4. SIGNAL-ONLY ALERT DISPATCH (CONSOLE + OPTIONAL TELEGRAM)
+# 5. SIGNAL-ONLY ALERT DISPATCH (CONSOLE + OPTIONAL TELEGRAM)
 # ==============================================================================
+def _telegram_api_call(method: str, params: dict) -> dict | None:
+    bot_token = os.environ.get("BOT_TOKEN", "").strip()
+    if not bot_token:
+        return None
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    payload = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"[WARN] Telegram API '{method}' failed: {exc}", flush=True)
+        return None
+
+
 def send_alert(broker: str, symbol: str, sig: dict, gale: GaleTracker) -> None:
     gale_line = ""
     if broker.lower() == "quotex" and gale.enabled:
@@ -281,39 +355,118 @@ def send_alert(broker: str, symbol: str, sig: dict, gale: GaleTracker) -> None:
     )
     print(msg, flush=True)
 
-    bot_token = os.environ.get("BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if bot_token and chat_id:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                resp.read()
-        except Exception as exc:
-            print(f"[WARN] Telegram alert failed: {exc}", flush=True)
+    if chat_id:
+        _telegram_api_call("sendMessage", {"chat_id": chat_id, "text": msg})
+
+
+def handle_telegram_command(text: str, chat_id: str, state: BotState) -> None:
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].split("@")[0].lower()
+    arg = parts[1] if len(parts) > 1 else ""
+
+    if cmd == "/addpair":
+        _, reply = state.add_pair(arg)
+    elif cmd == "/removepair":
+        _, reply = state.remove_pair(arg)
+    elif cmd == "/pairs":
+        pairs = state.get_symbols()
+        reply = f"Broker: {state.broker} | Active pairs: {', '.join(pairs) or '(none)'}"
+    elif cmd == "/gale":
+        if arg.upper() in {"WIN", "LOSS"}:
+            with state.lock:
+                reply = state.gale.record_outcome(arg.upper())
+        else:
+            with state.lock:
+                reply = (
+                    f"Gale enabled={state.gale.enabled}, step={state.gale.step_label()}, "
+                    f"next_stake={state.gale.next_stake()}, loss_pool={state.gale.accumulated_loss}. "
+                    f"Use /gale WIN or /gale LOSS."
+                )
+    else:
+        return
+
+    _telegram_api_call("sendMessage", {"chat_id": chat_id, "text": reply})
+
+
+def telegram_poller_loop(state: BotState) -> None:
+    if not os.environ.get("BOT_TOKEN", "").strip():
+        return
+    allowed_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    offset: int | None = None
+
+    while True:
+        params = {"timeout": 20}
+        if offset is not None:
+            params["offset"] = offset
+        data = _telegram_api_call("getUpdates", params)
+        if data and data.get("ok"):
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                txt = msg.get("text", "")
+                cid = str((msg.get("chat") or {}).get("id", ""))
+                if allowed_chat and cid != allowed_chat:
+                    continue
+                if txt.startswith("/"):
+                    handle_telegram_command(txt, cid, state)
+        time.sleep(2)
 
 
 # ==============================================================================
-# 5. PORT LISTENER + BACKGROUND SIGNAL LOOP
+# 6. HTTP STATUS + /addpair ENDPOINT, BROKER SELECTOR & SIGNAL LOOP
 # ==============================================================================
-def start_health_server() -> None:
+def start_http_server(state: BotState) -> None:
     port = int(os.environ.get("PORT", "10000"))
 
-    class HealthHandler(BaseHTTPRequestHandler):
+    class BotHandler(BaseHTTPRequestHandler):
         def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/addpair":
+                sym = (qs.get("symbol", [""])[0]).strip()
+                ok, info = state.add_pair(sym)
+                code = 200 if ok else 400
+                self._send_json(code, {"ok": ok, "message": info, "pairs": state.get_symbols()})
+                return
+
+            if parsed.path == "/gale":
+                outcome = (qs.get("outcome", [""])[0]).strip().upper()
+                with state.lock:
+                    info = state.gale.record_outcome(outcome) if outcome in {"WIN", "LOSS"} else state.gale.record_outcome(None)
+                    gale_info = {
+                        "enabled": state.gale.enabled,
+                        "step": state.gale.step_label(),
+                        "next_stake": state.gale.next_stake(),
+                        "accumulated_loss": state.gale.accumulated_loss,
+                    }
+                self._send_json(200, {"ok": True, "message": info, "gale": gale_info})
+                return
+
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"OK - Signal-only bot running")
+            body = f"OK | broker={state.broker} | pairs={','.join(state.get_symbols())}\n"
+            self.wfile.write(body.encode("utf-8"))
+
+        def _send_json(self, status_code: int, payload: dict):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
         def log_message(self, format, *args):
             return
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), BotHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    print(f"HTTP status listener bound on port {port}", flush=True)
+    print(f"HTTP listener bound on port {port}", flush=True)
 
 
 def select_broker_for_testing() -> str:
@@ -329,65 +482,70 @@ def select_broker_for_testing() -> str:
     return "quotex"
 
 
-def run_loop(
-    broker: str,
-    symbol: str,
-    period_seconds: int = 60,
-    poll_interval: int = 30,
-    adx_threshold: float = 24.0,
-    gale: GaleTracker | None = None,
-) -> None:
-    active_gale = gale or GaleTracker(enabled=(broker.lower() == "quotex"))
-    last_alerted_ts: int | None = None
+def parse_initial_symbols(broker: str) -> list[str]:
+    raw_multi = os.environ.get("SYMBOLS", "").strip()
+    if raw_multi:
+        items = [s.strip() for s in raw_multi.split(",") if s.strip()]
+        if items:
+            return items
+    default_sym = "EURUSD_otc" if broker == "quotex" else "EURUSD"
+    single = os.environ.get("SYMBOL", default_sym).strip()
+    return [single or default_sym]
+
+
+def run_signal_loop(state: BotState) -> None:
     print(
-        f"Starting signal-only monitor | broker={broker} | symbol={symbol} | "
-        f"ADX>={adx_threshold} | quotex_gale={active_gale.enabled}",
+        f"Starting signal-only monitor | broker={state.broker} | pairs={state.get_symbols()} | "
+        f"ADX>={state.adx_threshold} | quotex_gale={state.gale.enabled}",
         flush=True,
     )
 
     while True:
-        try:
-            df = fetch_candles(broker=broker, symbol=symbol, period_seconds=period_seconds, count=120)
-            sig = evaluate_signal(df, adx_threshold=adx_threshold)
-            if sig and sig["timestamp"] != last_alerted_ts:
-                send_alert(broker=broker, symbol=symbol, sig=sig, gale=active_gale)
-                last_alerted_ts = sig["timestamp"]
-        except Exception as exc:
-            print(f"[ERROR] Cycle failed for {broker}/{symbol}: {type(exc).__name__}: {exc}", flush=True)
+        symbols = state.get_symbols()
+        for sym in symbols:
+            try:
+                df = fetch_candles(
+                    broker=state.broker,
+                    symbol=sym,
+                    period_seconds=state.period_seconds,
+                    count=120,
+                )
+                sig = evaluate_signal(df, adx_threshold=state.adx_threshold)
+                if sig:
+                    with state.lock:
+                        prev_ts = state.last_alerted_ts.get(sym)
+                        if sig["timestamp"] != prev_ts:
+                            send_alert(broker=state.broker, symbol=sym, sig=sig, gale=state.gale)
+                            state.last_alerted_ts[sym] = sig["timestamp"]
+            except Exception as exc:
+                print(f"[ERROR] Cycle failed for {state.broker}/{sym}: {type(exc).__name__}: {exc}", flush=True)
 
-        time.sleep(poll_interval)
+        time.sleep(state.poll_interval)
 
 
 def main() -> None:
-    # Bind port first so Render's port scan succeeds quickly before any loop work.
-    start_health_server()
-
     chosen_broker = select_broker_for_testing()
-    test_symbol = os.environ.get("SYMBOL", "EURUSD_otc" if chosen_broker == "quotex" else "EURUSD").strip()
-    timeframe_sec = int(os.environ.get("TIMEFRAME_SEC", "60"))
-    poll_sec = int(os.environ.get("POLL_INTERVAL", "30"))
-    min_adx = float(os.environ.get("ADX_THRESHOLD", "24.0"))
+    initial_symbols = parse_initial_symbols(chosen_broker)
 
-    quotex_gale = GaleTracker(
-        enabled=(chosen_broker == "quotex"),
-        base_unit=float(os.environ.get("GALE_BASE_UNIT", "1.0")),
-        multiplier=float(os.environ.get("GALE_MULTIPLIER", "2.0")),
-        max_steps=int(os.environ.get("GALE_MAX_STEPS", "2")),
+    state = BotState(
+        broker=chosen_broker,
+        symbols=initial_symbols,
+        period_seconds=int(os.environ.get("TIMEFRAME_SEC", "60")),
+        poll_interval=int(os.environ.get("POLL_INTERVAL", "30")),
+        adx_threshold=float(os.environ.get("ADX_THRESHOLD", "24.0")),
+        gale=GaleTracker(
+            enabled=(chosen_broker == "quotex"),
+            base_unit=float(os.environ.get("GALE_BASE_UNIT", "1.0")),
+            multiplier=float(os.environ.get("GALE_MULTIPLIER", "2.0")),
+            max_steps=int(os.environ.get("GALE_MAX_STEPS", "2")),
+        ),
     )
 
-    worker = threading.Thread(
-        target=run_loop,
-        kwargs={
-            "broker": chosen_broker,
-            "symbol": test_symbol,
-            "period_seconds": timeframe_sec,
-            "poll_interval": poll_sec,
-            "adx_threshold": min_adx,
-            "gale": quotex_gale,
-        },
-        daemon=True,
-    )
-    worker.start()
+    # Bind port first so Render's free web service port scan passes quickly.
+    start_http_server(state)
+
+    threading.Thread(target=run_signal_loop, args=(state,), daemon=True).start()
+    threading.Thread(target=telegram_poller_loop, args=(state,), daemon=True).start()
 
     while True:
         time.sleep(60)
