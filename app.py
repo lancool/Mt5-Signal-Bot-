@@ -11,7 +11,14 @@ from zoneinfo import ZoneInfo
 
 import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 TWELVEDATA_API_KEY = os.environ["TWELVEDATA_API_KEY"].strip()
@@ -19,7 +26,7 @@ TWELVEDATA_API_KEY = os.environ["TWELVEDATA_API_KEY"].strip()
 HARARE_TZ = ZoneInfo("Africa/Harare")
 STATE_FILE = Path(__file__).with_name("mt5_state.json")
 
-PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "EUR/JPY"]
+DEFAULT_PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "EUR/JPY"]
 MT5_TIMEFRAMES = {
     "5M": "5min",
     "15M": "15min",
@@ -54,10 +61,23 @@ def start_health_server() -> None:
     print(f"Health server listening on 0.0.0.0:{port}")
 
 
+def normalize_symbol(raw: str) -> str:
+    cleaned = " ".join(raw.strip().upper().split())
+    if not cleaned or len(cleaned) > 25:
+        return ""
+    for ch in cleaned:
+        if not (ch.isalnum() or ch in ("/", "-", ".", "_", ":")):
+            return ""
+    if "/" not in cleaned and len(cleaned) == 6 and cleaned.isalpha():
+        cleaned = f"{cleaned[:3]}/{cleaned[3:]}"
+    return cleaned
+
+
 def load_state() -> dict[str, Any]:
     default_state: dict[str, Any] = {
         "timeframe": "15M",
         "running": False,
+        "pairs": list(DEFAULT_PAIRS),
         "wins": 0,
         "losses": 0,
         "history": [],
@@ -70,8 +90,18 @@ def load_state() -> dict[str, Any]:
                 default_state.update(saved)
         except Exception:
             pass
+
     if str(default_state.get("timeframe", "")).upper() not in MT5_TIMEFRAMES:
         default_state["timeframe"] = "15M"
+
+    clean_pairs: list[str] = []
+    raw_pairs = default_state.get("pairs")
+    if isinstance(raw_pairs, list):
+        for item in raw_pairs:
+            norm = normalize_symbol(str(item))
+            if norm and norm not in clean_pairs:
+                clean_pairs.append(norm)
+    default_state["pairs"] = clean_pairs if clean_pairs else list(DEFAULT_PAIRS)
     return default_state
 
 
@@ -80,6 +110,7 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 STATE = load_state()
+PENDING_ADD_PAIR: dict[int, bool] = {}
 
 
 def active_tf_label() -> str:
@@ -89,6 +120,27 @@ def active_tf_label() -> str:
 
 def active_td_interval() -> str:
     return MT5_TIMEFRAMES[active_tf_label()]
+
+
+def get_pairs() -> list[str]:
+    pairs = STATE.get("pairs")
+    if isinstance(pairs, list) and pairs:
+        return [str(p) for p in pairs]
+    return list(DEFAULT_PAIRS)
+
+
+def price_decimals(symbol: str, sample_price: float = 0.0) -> int:
+    sym = symbol.upper()
+    if "/" in sym:
+        base, quote = sym.split("/", 1)
+        if quote == "JPY" or base in ("XAU", "XAG", "XPT", "XPD", "WTI", "BRENT"):
+            return 2
+        if sample_price >= 100.0:
+            return 2
+        if sample_price >= 10.0:
+            return 3
+        return 5
+    return 2
 
 
 def main_keyboard() -> InlineKeyboardMarkup:
@@ -102,6 +154,10 @@ def main_keyboard() -> InlineKeyboardMarkup:
         [
             [InlineKeyboardButton(f"Scan Signal ({tf})", callback_data="mt5_scan")],
             tf_row,
+            [
+                InlineKeyboardButton("Add Pair", callback_data="mt5_addpair_prompt"),
+                InlineKeyboardButton("Pairs List", callback_data="mt5_pairs"),
+            ],
             [
                 InlineKeyboardButton("Recent Activity", callback_data="mt5_activity"),
                 InlineKeyboardButton("Signal Log", callback_data="mt5_log"),
@@ -129,32 +185,57 @@ def outcome_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def fetch_candles(symbol: str, interval: str, outputsize: int = 60) -> list[dict[str, Any]]:
-    resp = requests.get(
-        "https://api.twelvedata.com/time_series",
-        params={
-            "symbol": symbol,
-            "interval": interval,
-            "outputsize": outputsize,
-            "apikey": TWELVEDATA_API_KEY,
-        },
-        timeout=15,
-    )
-    data = resp.json()
-    values = data.get("values")
-    if not isinstance(values, list) or len(values) < 30:
-        return []
-    bars = []
-    for row in reversed(values):
-        bars.append(
-            {
-                "datetime": str(row["datetime"]),
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-            }
+def fetch_candles_with_status(
+    symbol: str, interval: str, outputsize: int = 60
+) -> tuple[list[dict[str, Any]], str]:
+    try:
+        resp = requests.get(
+            "https://api.twelvedata.com/time_series",
+            params={
+                "symbol": symbol,
+                "interval": interval,
+                "outputsize": outputsize,
+                "apikey": TWELVEDATA_API_KEY,
+            },
+            timeout=15,
         )
+        data = resp.json()
+    except Exception as exc:
+        return [], f"Request error: {exc}"
+
+    if not isinstance(data, dict):
+        return [], "Unexpected API response format."
+
+    if data.get("status") == "error" or ("code" in data and "values" not in data):
+        msg = str(data.get("message") or "API returned an error.")
+        return [], msg
+
+    values = data.get("values")
+    if not isinstance(values, list) or len(values) < 25:
+        return [], "Not enough candle bars returned for this symbol."
+
+    bars: list[dict[str, Any]] = []
+    for row in reversed(values):
+        try:
+            bars.append(
+                {
+                    "datetime": str(row["datetime"]),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if len(bars) < 25:
+        return [], "Not enough valid OHLC candles returned."
+    return bars, "OK"
+
+
+def fetch_candles(symbol: str, interval: str, outputsize: int = 60) -> list[dict[str, Any]]:
+    bars, _ = fetch_candles_with_status(symbol, interval, outputsize)
     return bars
 
 
@@ -204,7 +285,7 @@ def calc_atr_adx(bars: list[dict[str, Any]], period: int = 14) -> tuple[float, f
 
 def evaluate_pair(pair: str, bars: list[dict[str, Any]], tf_label: str) -> dict[str, Any] | None:
     closed = bars[:-1] if len(bars) > 35 else bars
-    if len(closed) < 30:
+    if len(closed) < 25:
         return None
 
     closes = [b["close"] for b in closed]
@@ -308,11 +389,13 @@ def format_signal_message(sig: dict[str, Any], entry_dt: datetime) -> str:
     side_emoji = "🟢" if side == "BUY" else "🔴"
     entry_str = entry_dt.strftime("%H:%M")
 
-    decimals = 2 if ("XAU" in pair.upper() or "JPY" in pair.upper()) else 5
     entry_px = float(sig["entry_price"])
     sl_px = float(sig["sl_price"])
     tp1_px = float(sig["tp1_price"])
     tp2_px = float(sig["tp2_price"])
+    bar_open = float(sig["bar_open"])
+    bar_close = float(sig["bar_close"])
+    decimals = price_decimals(pair, entry_px)
 
     return (
         f"📈 *{pair}* [MT5 {tf_label}] | *{entry_str} CAT* | *{side}* {side_emoji}\n\n"
@@ -321,7 +404,52 @@ def format_signal_message(sig: dict[str, Any], entry_dt: datetime) -> str:
         f"✅ *TP1:* `{tp1_px:.{decimals}f}`  |  🚀 *TP2:* `{tp2_px:.{decimals}f}`\n\n"
         f"💯 *SCORE {sig['score']}/4* ¦ *ADX {sig['adx']:.1f}* ¦ *ATRx {sig['atr_ratio']:.2f}*\n"
         f"——————————————————\n"
-        f"🕯️ Last Closed {tf_label} ({sig['bar_datetime']}): O={sig['bar_open']:.{decimals}f} | C={sig['bar_close']:.{decimals}f}"
+        f"🕯️ Last Closed {tf_label} ({sig['bar_datetime']}): O={bar_open:.{decimals}f} | C={bar_close:.{decimals}f}"
+    )
+
+
+async def add_symbol_for_user(update: Update, raw_symbol: str) -> None:
+    symbol = normalize_symbol(raw_symbol)
+    if not symbol:
+        await update.message.reply_text(
+            "⚠️ Please enter a valid symbol (e.g. `BTC/USD`, `AAPL`, `XAG/AUD`, `EUR/USD`).",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    current_pairs = get_pairs()
+    if symbol in current_pairs:
+        await update.message.reply_text(
+            f"ℹ️ *{symbol}* is already in your watchlist.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    status_msg = await update.message.reply_text(
+        f"🔎 Verifying *{symbol}* on Twelve Data...",
+        parse_mode="Markdown",
+    )
+    bars, status = await asyncio.to_thread(
+        fetch_candles_with_status, symbol, active_td_interval(), 35
+    )
+    if not bars:
+        await status_msg.edit_text(
+            f"❌ Could not add *{symbol}*.\nReason: `{status}`\nCheck the exact Twelve Data symbol format and try again.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    current_pairs.append(symbol)
+    STATE["pairs"] = current_pairs
+    save_state(STATE)
+
+    await status_msg.edit_text(
+        f"✅ Added *{symbol}* to your watchlist (*{len(current_pairs)}* active symbols).",
+        parse_mode="Markdown",
+        reply_markup=main_keyboard(),
     )
 
 
@@ -329,7 +457,7 @@ async def scan_best_setup() -> dict[str, Any] | None:
     tf_label = active_tf_label()
     interval = active_td_interval()
     candidates = []
-    for pair in PAIRS:
+    for pair in get_pairs():
         bars = await asyncio.to_thread(fetch_candles, pair, interval, 60)
         sig = evaluate_pair(pair, bars, tf_label)
         if sig:
@@ -343,11 +471,77 @@ async def scan_best_setup() -> dict[str, Any] | None:
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     STATE["running"] = True
     save_state(STATE)
+    pairs_text = ", ".join(f"`{p}`" for p in get_pairs())
     await update.message.reply_text(
-        f"📊 *MT5 Signal Scanner Ready*\nActive Timeframe: *{active_tf_label()}* (`{active_td_interval()}`)\nTap a timeframe or scan for a setup:",
+        f"📊 *MT5 Signal Scanner Ready*\n"
+        f"Timeframe: *{active_tf_label()}* (`{active_td_interval()}`)\n"
+        f"Watchlist ({len(get_pairs())}): {pairs_text}\n\n"
+        f"Use `/addpair SYMBOL` or tap *Add Pair* to add currencies, commodities, stocks, or crypto.",
         parse_mode="Markdown",
         reply_markup=main_keyboard(),
     )
+
+
+async def addpair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        user_id = update.effective_user.id if update.effective_user else 0
+        if user_id:
+            PENDING_ADD_PAIR[user_id] = True
+        await update.message.reply_text(
+            "➕ Send the symbol you want to add (currency, commodity, stock, or crypto)—for example `BTC/USD`, `AAPL`, `XAG/AUD`, or `AUD/USD`.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    raw = " ".join(context.args)
+    await add_symbol_for_user(update, raw)
+
+
+async def removepair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: `/removepair SYMBOL` (e.g., `/removepair BTC/USD`).",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    symbol = normalize_symbol(" ".join(context.args))
+    current_pairs = get_pairs()
+    if symbol not in current_pairs:
+        await update.message.reply_text(
+            f"⚠️ *{symbol}* is not in your current watchlist.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    if len(current_pairs) <= 1:
+        await update.message.reply_text(
+            "⚠️ Keep at least one symbol in your watchlist.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    current_pairs.remove(symbol)
+    STATE["pairs"] = current_pairs
+    save_state(STATE)
+    await update.message.reply_text(
+        f"🗑️ Removed *{symbol}* from your watchlist.",
+        parse_mode="Markdown",
+        reply_markup=main_keyboard(),
+    )
+
+
+async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text:
+        return
+    user_id = update.effective_user.id if update.effective_user else 0
+    if user_id and PENDING_ADD_PAIR.get(user_id):
+        PENDING_ADD_PAIR[user_id] = False
+        await add_symbol_for_user(update, update.message.text)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -355,7 +549,31 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await query.answer()
     data = query.data or ""
 
-    if data.startswith("mt5_tf:"):
+    if data == "mt5_addpair_prompt":
+        user_id = update.effective_user.id if update.effective_user else 0
+        if user_id:
+            PENDING_ADD_PAIR[user_id] = True
+        await query.message.reply_text(
+            "➕ *Add Pair / Asset*\nReply with any symbol supported by Twelve Data:\n"
+            "• *Currencies:* `AUD/USD`, `USD/CHF`\n"
+            "• *Commodities:* `XAU/USD`, `XAG/AUD`\n"
+            "• *Stocks:* `AAPL`, `TSLA`, `MSFT`\n"
+            "• *Crypto:* `BTC/USD`, `ETH/USD`\n\n"
+            "Or run `/addpair SYMBOL` anytime.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data == "mt5_pairs":
+        pairs_list = "\n".join(f"• `{p}`" for p in get_pairs())
+        await query.message.reply_text(
+            f"📋 *Active Watchlist ({len(get_pairs())})*\n{pairs_list}\n\n"
+            f"Add with `/addpair SYMBOL` or remove with `/removepair SYMBOL`.",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(),
+        )
+
+    elif data.startswith("mt5_tf:"):
         chosen = data.split(":", 1)[1].upper()
         if chosen in MT5_TIMEFRAMES:
             STATE["timeframe"] = chosen
@@ -374,7 +592,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         sig = await scan_best_setup()
         if not sig:
             await query.message.reply_text(
-                f"🔍 No qualifying MT5 setup on *{active_tf_label()}* at {now_cat.strftime('%H:%M')} CAT (ADX >= 24 filter active).",
+                f"🔍 No qualifying setup on *{active_tf_label()}* at {now_cat.strftime('%H:%M')} CAT (ADX >= 24 filter active).",
                 parse_mode="Markdown",
                 reply_markup=main_keyboard(),
             )
@@ -415,16 +633,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         total = w + l
         wr = (w / total * 100.0) if total > 0 else 0.0
         await query.message.reply_text(
-            f"📈 *MT5 Session Stats*\nTimeframe: *{active_tf_label()}*\nWins: *{w}* | Losses: *{l}* | Win Rate: *{wr:.1f}%*",
+            f"📈 *Session Stats*\nTimeframe: *{active_tf_label()}*\nWins: *{w}* | Losses: *{l}* | Win Rate: *{wr:.1f}%*",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
 
     elif data == "mt5_log":
         hist = list(STATE.get("history") or [])
-        body = "\n".join(f"• {row}" for row in hist[-10:]) if hist else "No closed MT5 trades logged yet."
+        body = "\n".join(f"• {row}" for row in hist[-10:]) if hist else "No closed trades logged yet."
         await query.message.reply_text(
-            f"🗒️ *Recent MT5 Signal Log*\n{body}",
+            f"🗒️ *Recent Signal Log*\n{body}",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
@@ -443,7 +661,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         STATE["active_signal"] = None
         save_state(STATE)
         await query.message.reply_text(
-            f"🔄 MT5 Scanner reset and ready on *{active_tf_label()}*.",
+            f"🔄 Scanner reset and ready on *{active_tf_label()}*.",
             parse_mode="Markdown",
             reply_markup=main_keyboard(),
         )
@@ -453,7 +671,10 @@ def main() -> None:
     start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("addpair", addpair_cmd))
+    app.add_handler(CommandHandler("removepair", removepair_cmd))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
     print("MT5 Signal Bot polling started...")
     app.run_polling(drop_pending_updates=True)
 
