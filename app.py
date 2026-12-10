@@ -1,6 +1,8 @@
 import asyncio
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -19,7 +21,6 @@ def compute_indicators(
     atr_period: int = 14,
     adx_period: int = 14,
 ) -> pd.DataFrame:
-    """Attach EMA, RSI, ATR, and ADX columns to a normalized OHLC DataFrame."""
     out = df.copy()
     high = out["high"].astype(float)
     low = out["low"].astype(float)
@@ -73,7 +74,6 @@ def evaluate_signal(
     rsi_buy_max: float = 70.0,
     rsi_sell_min: float = 30.0,
 ) -> dict | None:
-    """Evaluate latest candle for BUY/SELL signal when ADX >= adx_threshold."""
     min_bars = 40
     if df is None or len(df) < min_bars:
         return None
@@ -113,10 +113,6 @@ def evaluate_signal(
 # ==============================================================================
 @dataclass
 class GaleTracker:
-    """
-    Tracks notional Gale progression for Quotex signals only.
-    Does NOT execute orders; calculates recommended step & recovery size.
-    """
     enabled: bool
     base_unit: float = 1.0
     multiplier: float = 2.0
@@ -135,10 +131,6 @@ class GaleTracker:
         return "BASE" if self.current_step == 0 else f"GALE-{self.current_step}"
 
     def record_outcome(self, outcome: str | None) -> None:
-        """
-        Update step state when an outcome ('WIN' or 'LOSS') is supplied.
-        Resets on WIN or when max_steps is reached after a LOSS.
-        """
         if not self.enabled or not outcome:
             return
         mode = outcome.strip().upper()
@@ -150,7 +142,6 @@ class GaleTracker:
             if self.current_step < self.max_steps:
                 self.current_step += 1
             else:
-                # Cap reached: reset cycle so progression stays bounded
                 self.current_step = 0
                 self.accumulated_loss = 0.0
 
@@ -172,12 +163,44 @@ def normalize_candles(rows: list[dict]) -> pd.DataFrame:
 
 async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) -> list[dict]:
     """
-    Connect your Quotex PDF wrapper here using `ssid` (from QUOTEX_SSID).
-    Read-only candle fetch—no trade/order methods.
+    Fetch historical candles from Quotex using `ssid` (from QUOTEX_SSID).
+    Strictly read-only candle retrieval—no trade/order execution calls.
     """
-    raise NotImplementedError(
-        "Plug your Quotex wrapper's candle-fetch method here using `ssid`, `asset`, `period`, and `count`."
-    )
+    try:
+        from quotexapi.stable_api import Quotex
+    except ImportError as exc:
+        raise RuntimeError(
+            "Quotex wrapper package is not installed. Add your Quotex wrapper to requirements.txt and redeploy."
+        ) from exc
+
+    client = Quotex(email="", password="", lang="en")
+    if hasattr(client, "set_session_data"):
+        client.set_session_data(ssid=ssid)
+    else:
+        setattr(client, "ssid", ssid)
+
+    connected, _ = await client.connect()
+    if not connected:
+        raise RuntimeError("Quotex connection failed; check that QUOTEX_SSID is fresh and valid.")
+
+    end_ts = int(time.time())
+    raw_candles = await client.get_candles(asset, end_ts, count * period, period)
+
+    normalized: list[dict] = []
+    for item in raw_candles or []:
+        ts = item.get("time") or item.get("timestamp")
+        if ts is None:
+            continue
+        normalized.append(
+            {
+                "timestamp": int(ts),
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"]),
+            }
+        )
+    return normalized
 
 
 def get_quotex_candles(asset: str, period: int = 60, count: int = 120) -> pd.DataFrame:
@@ -206,7 +229,6 @@ def _mt5_timeframe_from_seconds(seconds: int):
 
 
 def get_exness_mt5_candles(symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
-    """Read historical candles from MetaTrader 5 (Exness) without placing trades."""
     import MetaTrader5 as mt5
 
     tf = _mt5_timeframe_from_seconds(period_seconds)
@@ -273,8 +295,27 @@ def send_alert(broker: str, symbol: str, sig: dict, gale: GaleTracker) -> None:
 
 
 # ==============================================================================
-# 5. BROKER SELECTION FOR TESTING & MAIN LOOP
+# 5. PORT LISTENER + BACKGROUND SIGNAL LOOP
 # ==============================================================================
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+
+    class HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK - Signal-only bot running")
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print(f"HTTP status listener bound on port {port}", flush=True)
+
+
 def select_broker_for_testing() -> str:
     env_broker = os.environ.get("BROKER", "").strip().lower()
     if env_broker in {"quotex", "mt5"}:
@@ -317,7 +358,10 @@ def run_loop(
         time.sleep(poll_interval)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    # Bind port first so Render's port scan succeeds quickly before any loop work.
+    start_health_server()
+
     chosen_broker = select_broker_for_testing()
     test_symbol = os.environ.get("SYMBOL", "EURUSD_otc" if chosen_broker == "quotex" else "EURUSD").strip()
     timeframe_sec = int(os.environ.get("TIMEFRAME_SEC", "60"))
@@ -331,12 +375,24 @@ if __name__ == "__main__":
         max_steps=int(os.environ.get("GALE_MAX_STEPS", "2")),
     )
 
-    run_loop(
-        broker=chosen_broker,
-        symbol=test_symbol,
-        period_seconds=timeframe_sec,
-        poll_interval=poll_sec,
-        adx_threshold=min_adx,
-        gale=quotex_gale,
+    worker = threading.Thread(
+        target=run_loop,
+        kwargs={
+            "broker": chosen_broker,
+            "symbol": test_symbol,
+            "period_seconds": timeframe_sec,
+            "poll_interval": poll_sec,
+            "adx_threshold": min_adx,
+            "gale": quotex_gale,
+        },
+        daemon=True,
     )
+    worker.start()
+
+    while True:
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
  
