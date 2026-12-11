@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import numpy as np
@@ -313,7 +314,7 @@ class BotState:
 
 
 # ==============================================================================
-# 4. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. MT5) - READ-ONLY
+# 4. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. TWELVEDATA) - READ-ONLY
 # ==============================================================================
 def normalize_candles(rows: list[dict]) -> pd.DataFrame:
     cols = ["timestamp", "open", "high", "low", "close"]
@@ -333,7 +334,8 @@ async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) ->
         from quotexpy import Quotex
     except ImportError as exc:
         raise RuntimeError(
-            "quotexpy is not installed. Ensure 'quotexpy==1.40.7' is in requirements.txt and redeploy."
+            "Could not import quotexpy (the package or one of its dependencies may be missing): "
+            f"{exc}. Confirm 'quotexpy==1.40.7' is installed in the Render build."
         ) from exc
 
     client = Quotex(email="", password="", lang="en")
@@ -378,55 +380,84 @@ def get_quotex_candles(asset: str, period: int = 300, count: int = 120) -> pd.Da
     return normalize_candles(rows)
 
 
-def _mt5_timeframe_from_seconds(seconds: int):
-    import MetaTrader5 as mt5
-
-    mapping = {
-        60: mt5.TIMEFRAME_M1,
-        300: mt5.TIMEFRAME_M5,
-        900: mt5.TIMEFRAME_M15,
-        1800: mt5.TIMEFRAME_M30,
-        3600: mt5.TIMEFRAME_H1,
-        14400: mt5.TIMEFRAME_H4,
-        86400: mt5.TIMEFRAME_D1,
-    }
-    if seconds not in mapping:
-        raise ValueError(f"Unsupported MT5 timeframe seconds: {seconds}")
-    return mapping[seconds]
+TWELVEDATA_INTERVALS = {
+    60: "1min",
+    300: "5min",
+    900: "15min",
+    1800: "30min",
+    3600: "1h",
+    14400: "4h",
+    86400: "1day",
+}
 
 
-def get_exness_mt5_candles(symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
-    """Read historical candles and live open price from MetaTrader 5 (no trade calls)."""
-    import MetaTrader5 as mt5
+def _twelvedata_symbol(symbol: str) -> str:
+    cleaned = symbol.strip().upper()
+    if cleaned.endswith("_OTC"):
+        raise ValueError("Twelve Data does not provide Quotex OTC symbols; use a Twelve Data symbol.")
+    if "/" not in cleaned and len(cleaned) == 6 and cleaned.isalpha():
+        return f"{cleaned[:3]}/{cleaned[3:]}"
+    return cleaned
 
-    tf = _mt5_timeframe_from_seconds(period_seconds)
-    if not mt5.initialize():
-        raise RuntimeError(f"MT5 initialize() failed: {mt5.last_error()}")
+
+def get_twelvedata_candles(symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
+    """Read candle data from Twelve Data for the MT5 signal option."""
+    api_key = os.environ.get("TWELVEDATA_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("TWELVEDATA_API_KEY environment variable is missing.")
     try:
-        rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
-        if rates is None or len(rates) == 0:
-            return normalize_candles([])
-        tick = mt5.symbol_info_tick(symbol)
-        live_price = float(tick.ask or tick.bid or 0.0) if tick is not None else 0.0
+        interval = TWELVEDATA_INTERVALS[period_seconds]
+    except KeyError:
+        raise ValueError(f"Unsupported Twelve Data timeframe: {period_seconds} seconds.") from None
 
-        rows = []
-        for idx, r in enumerate(rates):
-            is_last = idx == len(rates) - 1
+    api_symbol = _twelvedata_symbol(symbol)
+    query = urllib.parse.urlencode(
+        {
+            "symbol": api_symbol,
+            "interval": interval,
+            "outputsize": count,
+            "timezone": "UTC",
+            "apikey": api_key,
+        }
+    )
+    url = f"https://api.twelvedata.com/time_series?{query}"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Twelve Data returned HTTP {exc.code} for {api_symbol}.") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach Twelve Data: {exc.reason}") from None
+
+    values = payload.get("values") if isinstance(payload, dict) else None
+    if not isinstance(values, list):
+        message = (
+            payload.get("message", "no candle values returned")
+            if isinstance(payload, dict)
+            else "invalid response"
+        )
+        raise RuntimeError(f"Twelve Data candle request failed for {api_symbol}: {message}")
+    if not values:
+        raise RuntimeError(f"Twelve Data returned no candles for {api_symbol}.")
+
+    rows = []
+    try:
+        for item in reversed(values):
+            candle_time = datetime.fromisoformat(str(item["datetime"]).replace("Z", "+00:00"))
+            if candle_time.tzinfo is None:
+                candle_time = candle_time.replace(tzinfo=timezone.utc)
             rows.append(
                 {
-                    "timestamp": int(r["time"]),
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
-                    "current_open": live_price if (is_last and live_price > 0) else float(r["open"]),
+                    "timestamp": int(candle_time.timestamp()),
+                    "open": float(item["open"]),
+                    "high": float(item["high"]),
+                    "low": float(item["low"]),
+                    "close": float(item["close"]),
                 }
             )
-        df = normalize_candles(rows)
-        df["current_open"] = [row["current_open"] for row in rows]
-        return df
-    finally:
-        mt5.shutdown()
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Twelve Data returned malformed candle data for {api_symbol}: {exc}") from exc
+    return normalize_candles(rows)
 
 
 def fetch_candles(broker: str, symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
@@ -434,7 +465,7 @@ def fetch_candles(broker: str, symbol: str, period_seconds: int = 300, count: in
     if choice == "quotex":
         return get_quotex_candles(asset=symbol, period=period_seconds, count=count)
     if choice == "mt5":
-        return get_exness_mt5_candles(symbol=symbol, period_seconds=period_seconds, count=count)
+        return get_twelvedata_candles(symbol=symbol, period_seconds=period_seconds, count=count)
     raise ValueError(f"Unsupported BROKER '{broker}'. Choose 'quotex' or 'mt5'.")
 
 
