@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -75,6 +76,8 @@ def evaluate_signal(
     adx_threshold: float = 24.0,
     rsi_buy_max: float = 70.0,
     rsi_sell_min: float = 30.0,
+    sl_atr_mult: float = 1.5,
+    tp_atr_mult: float = 2.0,
 ) -> dict | None:
     """Evaluate latest candle for BUY/SELL signal when ADX >= adx_threshold."""
     min_bars = 40
@@ -89,6 +92,7 @@ def evaluate_signal(
         or pd.isna(latest["rsi"])
         or pd.isna(latest["ema_fast"])
         or pd.isna(latest["ema_slow"])
+        or pd.isna(latest["atr"])
     ):
         return None
 
@@ -104,13 +108,37 @@ def evaluate_signal(
     if direction is None:
         return None
 
+    score = sum(
+        [
+            float(latest["adx"]) >= adx_threshold,
+            (latest["ema_fast"] > latest["ema_slow"]) if direction == "BUY" else (latest["ema_fast"] < latest["ema_slow"]),
+            (latest["rsi"] < rsi_buy_max) if direction == "BUY" else (latest["rsi"] > rsi_sell_min),
+            float(latest["atr"]) > 0.0,
+        ]
+    )
+
+    atr_val = float(latest["atr"])
+    avg_atr = float(ind["atr"].tail(20).mean()) or atr_val
+    atr_ratio = atr_val / avg_atr if avg_atr else 1.0
+
+    entry_open = float(latest.get("current_open", latest["open"]))
+    if direction == "BUY":
+        sl_price = entry_open - (atr_val * sl_atr_mult)
+        tp_price = entry_open + (atr_val * tp_atr_mult)
+    else:
+        sl_price = entry_open + (atr_val * sl_atr_mult)
+        tp_price = entry_open - (atr_val * tp_atr_mult)
+
     return {
         "signal": direction,
+        "score": score,
+        "open": float(latest["open"]),
         "close": float(latest["close"]),
-        "ema_fast": float(latest["ema_fast"]),
-        "ema_slow": float(latest["ema_slow"]),
-        "rsi": float(latest["rsi"]),
-        "atr": float(latest["atr"]),
+        "current_open": entry_open,
+        "sl": sl_price,
+        "tp": tp_price,
+        "atr": atr_val,
+        "atr_ratio": atr_ratio,
         "adx": float(latest["adx"]),
         "timestamp": int(latest["timestamp"]),
     }
@@ -128,16 +156,13 @@ GALE_STEP_LABELS = {
 
 @dataclass
 class GaleTracker:
-    """
-    Signal-only 3-stage Gale tracker for Quotex (5m cadence between steps).
-    Never places orders; tracks notional stakes and outcomes.
-    """
+    """Signal-only 3-stage Gale tracker for Quotex (5m spacing between steps)."""
 
     enabled: bool
     base_unit: float = 1.0
     multiplier: float = 2.0
-    max_steps: int = 2  # 0 = Initial, 1 = 1st Gale, 2 = 2nd Gale
-    step_interval_sec: int = 300  # 5 minutes between each Gale step
+    max_steps: int = 2
+    step_interval_sec: int = 300
     current_step: int = 0
     accumulated_loss: float = 0.0
     direct_wins: int = 0
@@ -190,10 +215,7 @@ class GaleTracker:
             self.losses += 1
             self.current_step = 0
             self.accumulated_loss = 0.0
-            return (
-                f"Recorded Loss ❌ at 2nd Gale -> Cycle closed as Loss; "
-                f"reset to {self.step_label()}."
-            )
+            return f"Recorded Loss ❌ at 2nd Gale -> Cycle closed as Loss; reset to {self.step_label()}."
 
         return "Unknown outcome."
 
@@ -228,7 +250,6 @@ class BotState:
             self.broker = choice
             self.last_alerted_ts.clear()
             if choice == "quotex":
-                # Quotex defaults to 5m (300s) with 3-stage Gale (Initial, 1st Gale, 2nd Gale)
                 self.period_seconds = 300
                 self.gale = GaleTracker(
                     enabled=True,
@@ -241,22 +262,21 @@ class BotState:
                     default_q = os.environ.get("QUOTEX_SYMBOL", "EURUSD_otc").strip() or "EURUSD_otc"
                     self.symbols = [default_q]
                 return (
-                    "Broker set to *Quotex* (Signal-Only).\n"
-                    "Default timeframe: *5m* with 3 steps spaced 5m apart:\n"
+                    "Broker set to Quotex (Signal-Only).\n"
+                    "Default timeframe: 5m with 3 steps spaced 5m apart:\n"
                     "1. Initial Trade (0m)\n"
                     "2. 1st Gale (+5m)\n"
                     "3. 2nd Gale (+10m)\n"
-                    "Use *Next* to mark Direct Win ✅, Win with Gale ✅, or Loss ❌."
+                    "Use Next to mark Direct Win ✅, Win with Gale ✅, or Loss ❌."
                 )
 
-            # MT5: timeframe selection only (no Gale flow)
             self.gale.enabled = False
             self.gale.current_step = 0
             self.gale.accumulated_loss = 0.0
             if not self.symbols or any(s.lower().endswith("_otc") for s in self.symbols):
                 default_m = os.environ.get("MT5_SYMBOL", "EURUSD").strip() or "EURUSD"
                 self.symbols = [default_m]
-            return "Broker set to *MT5* (Signal-Only). Choose a timeframe below:"
+            return "Broker set to MT5 (Signal-Only). Choose a timeframe below:"
 
     def set_mt5_timeframe(self, seconds: int, label: str) -> str:
         with self.lock:
@@ -264,7 +284,7 @@ class BotState:
             self.period_seconds = seconds
             self.gale.enabled = False
             self.last_alerted_ts.clear()
-            return f"MT5 timeframe set to *{label}* ({seconds}s). Active pairs: {', '.join(self.symbols)}"
+            return f"MT5 timeframe set to {label} ({seconds}s). Active pairs: {', '.join(self.symbols)}"
 
     def add_pair(self, symbol: str) -> tuple[bool, str]:
         cleaned = (symbol or "").strip()
@@ -293,7 +313,7 @@ class BotState:
 
 
 # ==============================================================================
-# 4. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. EXNESS MT5)
+# 4. NORMALIZED CANDLE ADAPTERS (QUOTEX vs. MT5) - READ-ONLY
 # ==============================================================================
 def normalize_candles(rows: list[dict]) -> pd.DataFrame:
     cols = ["timestamp", "open", "high", "low", "close"]
@@ -308,15 +328,12 @@ def normalize_candles(rows: list[dict]) -> pd.DataFrame:
 
 
 async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) -> list[dict]:
-    """
-    Fetch historical candles from Quotex using `ssid` (from QUOTEX_SSID).
-    Strictly read-only candle retrieval—no trade/order execution calls.
-    """
+    """Read-only candle retrieval via quotexpy using QUOTEX_SSID (no trade calls)."""
     try:
-        from quotexapi.stable_api import Quotex
+        from quotexpy import Quotex
     except ImportError as exc:
         raise RuntimeError(
-            "Quotex wrapper package is not installed. Add your Quotex wrapper to requirements.txt and redeploy."
+            "quotexpy is not installed. Ensure 'quotexpy==1.40.7' is in requirements.txt and redeploy."
         ) from exc
 
     client = Quotex(email="", password="", lang="en")
@@ -329,24 +346,28 @@ async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) ->
     if not connected:
         raise RuntimeError("Quotex connection failed; check that QUOTEX_SSID is fresh and valid.")
 
-    end_ts = int(time.time())
-    raw_candles = await client.get_candles(asset, end_ts, count * period, period)
+    try:
+        end_ts = int(time.time())
+        raw_candles = await client.get_candles(asset, end_ts, count * period, period)
 
-    normalized: list[dict] = []
-    for item in raw_candles or []:
-        ts = item.get("time") or item.get("timestamp")
-        if ts is None:
-            continue
-        normalized.append(
-            {
-                "timestamp": int(ts),
-                "open": float(item["open"]),
-                "high": float(item["high"]),
-                "low": float(item["low"]),
-                "close": float(item["close"]),
-            }
-        )
-    return normalized
+        normalized: list[dict] = []
+        for item in raw_candles or []:
+            ts = item.get("time") or item.get("timestamp")
+            if ts is None:
+                continue
+            normalized.append(
+                {
+                    "timestamp": int(ts),
+                    "open": float(item["open"]),
+                    "high": float(item["high"]),
+                    "low": float(item["low"]),
+                    "close": float(item["close"]),
+                }
+            )
+        return normalized
+    finally:
+        if hasattr(client, "close"):
+            await client.close()
 
 
 def get_quotex_candles(asset: str, period: int = 300, count: int = 120) -> pd.DataFrame:
@@ -375,7 +396,7 @@ def _mt5_timeframe_from_seconds(seconds: int):
 
 
 def get_exness_mt5_candles(symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
-    """Read historical candles from MetaTrader 5 (Exness) without placing trades."""
+    """Read historical candles and live open price from MetaTrader 5 (no trade calls)."""
     import MetaTrader5 as mt5
 
     tf = _mt5_timeframe_from_seconds(period_seconds)
@@ -385,17 +406,25 @@ def get_exness_mt5_candles(symbol: str, period_seconds: int = 300, count: int = 
         rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
         if rates is None or len(rates) == 0:
             return normalize_candles([])
-        rows = [
-            {
-                "timestamp": int(r["time"]),
-                "open": float(r["open"]),
-                "high": float(r["high"]),
-                "low": float(r["low"]),
-                "close": float(r["close"]),
-            }
-            for r in rates
-        ]
-        return normalize_candles(rows)
+        tick = mt5.symbol_info_tick(symbol)
+        live_price = float(tick.ask or tick.bid or 0.0) if tick is not None else 0.0
+
+        rows = []
+        for idx, r in enumerate(rates):
+            is_last = idx == len(rates) - 1
+            rows.append(
+                {
+                    "timestamp": int(r["time"]),
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "current_open": live_price if (is_last and live_price > 0) else float(r["open"]),
+                }
+            )
+        df = normalize_candles(rows)
+        df["current_open"] = [row["current_open"] for row in rows]
+        return df
     finally:
         mt5.shutdown()
 
@@ -431,7 +460,6 @@ def _telegram_api_call(method: str, params: dict) -> dict | None:
     poll_timeout = int(params.get("timeout", 0))
     http_timeout = max(15, poll_timeout + 5)
 
-    # Use JSON body when `reply_markup` is present so nested inline keyboards encode cleanly
     if "reply_markup" in params and not isinstance(params["reply_markup"], str):
         body = json.dumps(params).encode("utf-8")
         headers = {"Content-Type": "application/json; charset=utf-8"}
@@ -492,21 +520,40 @@ def _mt5_timeframe_keyboard() -> dict:
     return {"inline_keyboard": rows}
 
 
-def send_alert(broker: str, symbol: str, sig: dict, state: BotState) -> None:
-    extra_line = ""
-    reply_markup = None
+def _fmt_hhmm(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M")
 
-    if broker.lower() == "quotex" and state.gale.enabled:
-        extra_line = f"\n{state.gale.schedule_summary()}"
+
+def send_alert(broker: str, symbol: str, sig: dict, state: BotState) -> None:
+    sig_ts = int(sig["timestamp"])
+    tf_min = max(1, state.period_seconds // 60)
+    entry_ts = sig_ts + state.period_seconds
+    gale1_ts = entry_ts + 300
+    gale2_ts = entry_ts + 600
+
+    direction_badge = "BUY 🟩" if sig["signal"] == "BUY" else "SELL 🟥"
+    closed_utc = datetime.fromtimestamp(sig_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if broker.lower() == "quotex":
+        detail_block = (
+            f"\n⏱️TIME TO {_fmt_hhmm(entry_ts)}\n"
+            f"🔁1️⃣ GALE -> {_fmt_hhmm(gale1_ts)}\n"
+            f"🔂2️⃣ GALE -> {_fmt_hhmm(gale2_ts)}"
+        )
         reply_markup = _quotex_next_keyboard()
     else:
-        extra_line = f"\nTimeframe: {state.period_seconds}s"
+        detail_block = (
+            f"\n⏱️TF: {tf_min}M | OPEN: {sig['current_open']:.5f}\n"
+            f"🛑SL: {sig['sl']:.5f} | 🎯TP: {sig['tp']:.5f}"
+        )
+        reply_markup = _mt5_timeframe_keyboard()
 
     msg = (
-        f"[SIGNAL-ONLY | {broker.upper()}] {symbol} -> {sig['signal']}\n"
-        f"Close: {sig['close']:.5f} | EMA Fast/Slow: {sig['ema_fast']:.5f}/{sig['ema_slow']:.5f}\n"
-        f"RSI: {sig['rsi']:.2f} | ATR: {sig['atr']:.5f} | ADX: {sig['adx']:.2f}"
-        f"{extra_line}"
+        f"💹 {symbol} [LIVE SPOT]; {_fmt_hhmm(entry_ts)} ; {direction_badge}\n"
+        f"{detail_block}\n\n"
+        f"💯 SCORE {sig['score']}/4 ¦ ADX {sig['adx']:.1f} ¦ ATRx {sig['atr_ratio']:.2f}\n"
+        f"——————————————————\n"
+        f"🕯️ Last Closed {tf_min}M ({closed_utc}): O={sig['open']:.5f} | C={sig['close']:.5f}"
     )
     print(msg, flush=True)
 
@@ -565,7 +612,6 @@ def handle_callback_query(cb: dict, allowed_chat: str, state: BotState) -> None:
     msg = cb.get("message") or {}
     chat_id = str((msg.get("chat") or {}).get("id", ""))
 
-    # Acknowledge callback immediately so Telegram clears the button loading state
     if cb_id:
         _telegram_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
 
@@ -737,12 +783,10 @@ def select_broker_for_testing() -> str:
     env_broker = os.environ.get("BROKER", "").strip().lower()
     if env_broker in {"quotex", "mt5"}:
         return env_broker
-
     if os.isatty(0):
         choice = input("Select broker for testing [quotex / mt5] (default: quotex): ").strip().lower()
         if choice in {"quotex", "mt5"}:
             return choice
-
     return "quotex"
 
 
@@ -806,9 +850,7 @@ def main() -> None:
         ),
     )
 
-    # Bind port first so Render's free web service port scan passes quickly.
     start_http_server(state)
-
     threading.Thread(target=run_signal_loop, args=(state,), daemon=True).start()
     threading.Thread(target=telegram_poller_loop, args=(state,), daemon=True).start()
 
@@ -818,4 +860,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
- 
