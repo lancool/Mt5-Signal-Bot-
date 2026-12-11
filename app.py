@@ -117,21 +117,32 @@ def evaluate_signal(
 
 
 # ==============================================================================
-# 2. QUOTEX GALE RECOVERY TRACKER (SIGNAL-ONLY PLANNING)
+# 2. QUOTEX 3-GALE SESSION TRACKER (SIGNAL-ONLY PLANNING)
 # ==============================================================================
+GALE_STEP_LABELS = {
+    0: "1. Initial Trade (0m)",
+    1: "2. 1st Gale (+5m)",
+    2: "3. 2nd Gale (+10m)",
+}
+
+
 @dataclass
 class GaleTracker:
     """
-    Tracks notional Gale progression for Quotex signals only.
-    Never places orders; calculates recommended step & recovery math.
+    Signal-only 3-stage Gale tracker for Quotex (5m cadence between steps).
+    Never places orders; tracks notional stakes and outcomes.
     """
 
     enabled: bool
     base_unit: float = 1.0
     multiplier: float = 2.0
-    max_steps: int = 2
+    max_steps: int = 2  # 0 = Initial, 1 = 1st Gale, 2 = 2nd Gale
+    step_interval_sec: int = 300  # 5 minutes between each Gale step
     current_step: int = 0
     accumulated_loss: float = 0.0
+    direct_wins: int = 0
+    gale_wins: int = 0
+    losses: int = 0
 
     def next_stake(self) -> float:
         if not self.enabled:
@@ -141,42 +152,119 @@ class GaleTracker:
     def step_label(self) -> str:
         if not self.enabled:
             return "OFF"
-        return "BASE" if self.current_step == 0 else f"GALE-{self.current_step}"
+        return GALE_STEP_LABELS.get(self.current_step, f"Gale Step {self.current_step}")
 
-    def record_outcome(self, outcome: str | None) -> str:
+    def schedule_summary(self) -> str:
+        offset_min = self.current_step * (self.step_interval_sec // 60)
+        return (
+            f"Timeframe: 5m | Current: {self.step_label()} | "
+            f"Offset: +{offset_min}m | Stake: {self.next_stake()} | "
+            f"Wins (Direct/Gale): {self.direct_wins}/{self.gale_wins} | Losses: {self.losses}"
+        )
+
+    def apply_outcome(self, outcome: str) -> str:
         if not self.enabled:
-            return "Gale tracking is disabled (only active for quotex)."
-        if not outcome:
-            return f"State: {self.step_label()}, next stake={self.next_stake()}, loss_pool={self.accumulated_loss}"
+            return "Gale tracking is only active when Quotex is selected."
         mode = outcome.strip().upper()
-        if mode == "WIN":
+
+        if mode == "DIRECT_WIN":
+            self.direct_wins += 1
             self.current_step = 0
             self.accumulated_loss = 0.0
-            return "Recorded WIN -> reset to BASE (step 0)."
+            return f"Recorded Direct Win ✅ -> Reset to {self.step_label()}."
+
+        if mode == "GALE_WIN":
+            self.gale_wins += 1
+            self.current_step = 0
+            self.accumulated_loss = 0.0
+            return f"Recorded Win with Gale ✅ -> Reset to {self.step_label()}."
+
         if mode == "LOSS":
             self.accumulated_loss = round(self.accumulated_loss + self.next_stake(), 4)
             if self.current_step < self.max_steps:
                 self.current_step += 1
-                return f"Recorded LOSS -> advanced to {self.step_label()} (next stake={self.next_stake()})."
+                return (
+                    f"Recorded Loss ❌ -> Moved to {self.step_label()} "
+                    f"(next stake: {self.next_stake()}, prior loss: {self.accumulated_loss})."
+                )
+            self.losses += 1
             self.current_step = 0
             self.accumulated_loss = 0.0
-            return "Recorded LOSS at max_steps -> reset cycle to BASE (step 0)."
-        return "Use 'WIN' or 'LOSS'."
+            return (
+                f"Recorded Loss ❌ at 2nd Gale -> Cycle closed as Loss; "
+                f"reset to {self.step_label()}."
+            )
+
+        return "Unknown outcome."
+
+    def record_outcome(self, outcome: str | None) -> str:
+        if not outcome:
+            return self.schedule_summary()
+        up = outcome.strip().upper()
+        if up == "WIN":
+            return self.apply_outcome("GALE_WIN" if self.current_step > 0 else "DIRECT_WIN")
+        return self.apply_outcome(up)
 
 
 # ==============================================================================
-# 3. THREAD-SAFE WATCHLIST & STATE REGISTRY (/addpair SUPPORT)
+# 3. THREAD-SAFE WATCHLIST & SESSION STATE REGISTRY
 # ==============================================================================
 @dataclass
 class BotState:
     broker: str
     symbols: list[str] = field(default_factory=list)
-    period_seconds: int = 60
+    period_seconds: int = 300
     poll_interval: int = 30
     adx_threshold: float = 24.0
     gale: GaleTracker = field(default_factory=lambda: GaleTracker(enabled=True))
     last_alerted_ts: dict[str, int] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def set_broker(self, broker: str) -> str:
+        choice = broker.strip().lower()
+        if choice not in {"quotex", "mt5"}:
+            return "Unsupported broker."
+        with self.lock:
+            self.broker = choice
+            self.last_alerted_ts.clear()
+            if choice == "quotex":
+                # Quotex defaults to 5m (300s) with 3-stage Gale (Initial, 1st Gale, 2nd Gale)
+                self.period_seconds = 300
+                self.gale = GaleTracker(
+                    enabled=True,
+                    base_unit=float(os.environ.get("GALE_BASE_UNIT", "1.0")),
+                    multiplier=float(os.environ.get("GALE_MULTIPLIER", "2.0")),
+                    max_steps=2,
+                    step_interval_sec=300,
+                )
+                if not self.symbols or all(not s.endswith("_otc") and "_" not in s for s in self.symbols):
+                    default_q = os.environ.get("QUOTEX_SYMBOL", "EURUSD_otc").strip() or "EURUSD_otc"
+                    self.symbols = [default_q]
+                return (
+                    "Broker set to *Quotex* (Signal-Only).\n"
+                    "Default timeframe: *5m* with 3 steps spaced 5m apart:\n"
+                    "1. Initial Trade (0m)\n"
+                    "2. 1st Gale (+5m)\n"
+                    "3. 2nd Gale (+10m)\n"
+                    "Use *Next* to mark Direct Win ✅, Win with Gale ✅, or Loss ❌."
+                )
+
+            # MT5: timeframe selection only (no Gale flow)
+            self.gale.enabled = False
+            self.gale.current_step = 0
+            self.gale.accumulated_loss = 0.0
+            if not self.symbols or any(s.lower().endswith("_otc") for s in self.symbols):
+                default_m = os.environ.get("MT5_SYMBOL", "EURUSD").strip() or "EURUSD"
+                self.symbols = [default_m]
+            return "Broker set to *MT5* (Signal-Only). Choose a timeframe below:"
+
+    def set_mt5_timeframe(self, seconds: int, label: str) -> str:
+        with self.lock:
+            self.broker = "mt5"
+            self.period_seconds = seconds
+            self.gale.enabled = False
+            self.last_alerted_ts.clear()
+            return f"MT5 timeframe set to *{label}* ({seconds}s). Active pairs: {', '.join(self.symbols)}"
 
     def add_pair(self, symbol: str) -> tuple[bool, str]:
         cleaned = (symbol or "").strip()
@@ -261,7 +349,7 @@ async def _fetch_quotex_async(asset: str, period: int, count: int, ssid: str) ->
     return normalized
 
 
-def get_quotex_candles(asset: str, period: int = 60, count: int = 120) -> pd.DataFrame:
+def get_quotex_candles(asset: str, period: int = 300, count: int = 120) -> pd.DataFrame:
     ssid = os.environ.get("QUOTEX_SSID", "").strip()
     if not ssid:
         raise RuntimeError("QUOTEX_SSID environment variable is missing.")
@@ -286,7 +374,7 @@ def _mt5_timeframe_from_seconds(seconds: int):
     return mapping[seconds]
 
 
-def get_exness_mt5_candles(symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
+def get_exness_mt5_candles(symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
     """Read historical candles from MetaTrader 5 (Exness) without placing trades."""
     import MetaTrader5 as mt5
 
@@ -312,7 +400,7 @@ def get_exness_mt5_candles(symbol: str, period_seconds: int = 60, count: int = 1
         mt5.shutdown()
 
 
-def fetch_candles(broker: str, symbol: str, period_seconds: int = 60, count: int = 120) -> pd.DataFrame:
+def fetch_candles(broker: str, symbol: str, period_seconds: int = 300, count: int = 120) -> pd.DataFrame:
     choice = broker.strip().lower()
     if choice == "quotex":
         return get_quotex_candles(asset=symbol, period=period_seconds, count=count)
@@ -322,20 +410,36 @@ def fetch_candles(broker: str, symbol: str, period_seconds: int = 60, count: int
 
 
 # ==============================================================================
-# 5. SIGNAL-ONLY ALERT DISPATCH (CONSOLE + OPTIONAL TELEGRAM)
+# 5. TELEGRAM MENUS, CALLBACKS, COMMANDS & SIGNAL-ONLY ALERTS
 # ==============================================================================
+MT5_TIMEFRAMES = [
+    ("1m", 60),
+    ("5m", 300),
+    ("15m", 900),
+    ("30m", 1800),
+    ("1h", 3600),
+    ("4h", 14400),
+    ("1d", 86400),
+]
+
+
 def _telegram_api_call(method: str, params: dict) -> dict | None:
     bot_token = os.environ.get("BOT_TOKEN", "").strip()
     if not bot_token:
         return None
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
-    payload = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
-
-    # Ensure socket timeout exceeds Telegram's long-poll `timeout` parameter
     poll_timeout = int(params.get("timeout", 0))
     http_timeout = max(15, poll_timeout + 5)
 
+    # Use JSON body when `reply_markup` is present so nested inline keyboards encode cleanly
+    if "reply_markup" in params and not isinstance(params["reply_markup"], str):
+        body = json.dumps(params).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+    else:
+        body = urllib.parse.urlencode(params).encode("utf-8")
+        headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=http_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -344,25 +448,74 @@ def _telegram_api_call(method: str, params: dict) -> dict | None:
         return None
 
 
-def send_alert(broker: str, symbol: str, sig: dict, gale: GaleTracker) -> None:
-    gale_line = ""
-    if broker.lower() == "quotex" and gale.enabled:
-        gale_line = (
-            f"\nGale Mode: {gale.step_label()} (step {gale.current_step}/{gale.max_steps}) | "
-            f"Notional Stake: {gale.next_stake()} | Prior Loss Pool: {gale.accumulated_loss}"
-        )
+def _broker_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Quotex (5m + 3 Gale)", "callback_data": "broker:quotex"},
+                {"text": "MT5 (Timeframes)", "callback_data": "broker:mt5"},
+            ]
+        ]
+    }
+
+
+def _quotex_next_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Next ➡️", "callback_data": "q:next_menu"}],
+            [{"text": "Switch Broker", "callback_data": "menu:start"}],
+        ]
+    }
+
+
+def _quotex_outcome_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Direct Win ✅", "callback_data": "q:out:DIRECT_WIN"}],
+            [{"text": "Win with Gale ✅", "callback_data": "q:out:GALE_WIN"}],
+            [{"text": "Loss ❌", "callback_data": "q:out:LOSS"}],
+        ]
+    }
+
+
+def _mt5_timeframe_keyboard() -> dict:
+    rows = []
+    row = []
+    for label, secs in MT5_TIMEFRAMES:
+        row.append({"text": label, "callback_data": f"mt5:tf:{secs}:{label}"})
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "Switch Broker", "callback_data": "menu:start"}])
+    return {"inline_keyboard": rows}
+
+
+def send_alert(broker: str, symbol: str, sig: dict, state: BotState) -> None:
+    extra_line = ""
+    reply_markup = None
+
+    if broker.lower() == "quotex" and state.gale.enabled:
+        extra_line = f"\n{state.gale.schedule_summary()}"
+        reply_markup = _quotex_next_keyboard()
+    else:
+        extra_line = f"\nTimeframe: {state.period_seconds}s"
 
     msg = (
         f"[SIGNAL-ONLY | {broker.upper()}] {symbol} -> {sig['signal']}\n"
         f"Close: {sig['close']:.5f} | EMA Fast/Slow: {sig['ema_fast']:.5f}/{sig['ema_slow']:.5f}\n"
         f"RSI: {sig['rsi']:.2f} | ATR: {sig['atr']:.5f} | ADX: {sig['adx']:.2f}"
-        f"{gale_line}"
+        f"{extra_line}"
     )
     print(msg, flush=True)
 
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if chat_id:
-        _telegram_api_call("sendMessage", {"chat_id": chat_id, "text": msg})
+        payload = {"chat_id": chat_id, "text": msg}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        _telegram_api_call("sendMessage", payload)
 
 
 def handle_telegram_command(text: str, chat_id: str, state: BotState) -> None:
@@ -372,28 +525,128 @@ def handle_telegram_command(text: str, chat_id: str, state: BotState) -> None:
     cmd = parts[0].split("@")[0].lower()
     arg = parts[1] if len(parts) > 1 else ""
 
+    if cmd == "/start":
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Welcome (Signal-Only Mode). Choose a broker to begin:",
+                "reply_markup": _broker_keyboard(),
+            },
+        )
+        return
+
     if cmd == "/addpair":
         _, reply = state.add_pair(arg)
     elif cmd == "/removepair":
         _, reply = state.remove_pair(arg)
     elif cmd == "/pairs":
         pairs = state.get_symbols()
-        reply = f"Broker: {state.broker} | Active pairs: {', '.join(pairs) or '(none)'}"
+        reply = (
+            f"Broker: {state.broker} | TF: {state.period_seconds}s | "
+            f"Active pairs: {', '.join(pairs) or '(none)'}"
+        )
     elif cmd == "/gale":
-        if arg.upper() in {"WIN", "LOSS"}:
+        if arg.upper() in {"WIN", "LOSS", "DIRECT_WIN", "GALE_WIN"}:
             with state.lock:
                 reply = state.gale.record_outcome(arg.upper())
         else:
             with state.lock:
-                reply = (
-                    f"Gale enabled={state.gale.enabled}, step={state.gale.step_label()}, "
-                    f"next_stake={state.gale.next_stake()}, loss_pool={state.gale.accumulated_loss}. "
-                    f"Use /gale WIN or /gale LOSS."
-                )
+                reply = f"{state.gale.schedule_summary()}\nUse /gale WIN or /gale LOSS."
     else:
         return
 
     _telegram_api_call("sendMessage", {"chat_id": chat_id, "text": reply})
+
+
+def handle_callback_query(cb: dict, allowed_chat: str, state: BotState) -> None:
+    cb_id = cb.get("id")
+    data = cb.get("data", "")
+    msg = cb.get("message") or {}
+    chat_id = str((msg.get("chat") or {}).get("id", ""))
+
+    # Acknowledge callback immediately so Telegram clears the button loading state
+    if cb_id:
+        _telegram_api_call("answerCallbackQuery", {"callback_query_id": cb_id})
+
+    if not chat_id or (allowed_chat and chat_id != allowed_chat):
+        return
+
+    if data == "menu:start":
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Choose a broker:",
+                "reply_markup": _broker_keyboard(),
+            },
+        )
+        return
+
+    if data == "broker:quotex":
+        text = state.set_broker("quotex")
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "reply_markup": _quotex_next_keyboard(),
+            },
+        )
+        return
+
+    if data == "broker:mt5":
+        text = state.set_broker("mt5")
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "reply_markup": _mt5_timeframe_keyboard(),
+            },
+        )
+        return
+
+    if data == "q:next_menu":
+        with state.lock:
+            status = state.gale.schedule_summary()
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"Select outcome for current step:\n{status}",
+                "reply_markup": _quotex_outcome_keyboard(),
+            },
+        )
+        return
+
+    if data.startswith("q:out:"):
+        outcome = data.split(":", 2)[2]
+        with state.lock:
+            summary = state.gale.apply_outcome(outcome)
+            after = state.gale.schedule_summary()
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"{summary}\n{after}",
+                "reply_markup": _quotex_next_keyboard(),
+            },
+        )
+        return
+
+    if data.startswith("mt5:tf:"):
+        _, _, raw_secs, label = data.split(":", 3)
+        text = state.set_mt5_timeframe(int(raw_secs), label)
+        _telegram_api_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "reply_markup": _mt5_timeframe_keyboard(),
+            },
+        )
+        return
 
 
 def telegram_poller_loop(state: BotState) -> None:
@@ -410,6 +663,9 @@ def telegram_poller_loop(state: BotState) -> None:
         if data and data.get("ok"):
             for upd in data.get("result", []):
                 offset = upd["update_id"] + 1
+                if "callback_query" in upd:
+                    handle_callback_query(upd["callback_query"], allowed_chat, state)
+                    continue
                 msg = upd.get("message") or {}
                 txt = msg.get("text", "")
                 cid = str((msg.get("chat") or {}).get("id", ""))
@@ -421,7 +677,7 @@ def telegram_poller_loop(state: BotState) -> None:
 
 
 # ==============================================================================
-# 6. HTTP STATUS + /addpair ENDPOINT, BROKER SELECTOR & SIGNAL LOOP
+# 6. HTTP STATUS + ENDPOINTS, BROKER SELECTOR & SIGNAL LOOP
 # ==============================================================================
 def start_http_server(state: BotState) -> None:
     port = int(os.environ.get("PORT", "10000"))
@@ -441,11 +697,7 @@ def start_http_server(state: BotState) -> None:
             if parsed.path == "/gale":
                 outcome = (qs.get("outcome", [""])[0]).strip().upper()
                 with state.lock:
-                    info = (
-                        state.gale.record_outcome(outcome)
-                        if outcome in {"WIN", "LOSS"}
-                        else state.gale.record_outcome(None)
-                    )
+                    info = state.gale.record_outcome(outcome if outcome else None)
                     gale_info = {
                         "enabled": state.gale.enabled,
                         "step": state.gale.step_label(),
@@ -458,7 +710,10 @@ def start_http_server(state: BotState) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            body = f"OK | broker={state.broker} | pairs={','.join(state.get_symbols())}\n"
+            body = (
+                f"OK | broker={state.broker} | tf={state.period_seconds}s | "
+                f"pairs={','.join(state.get_symbols())}\n"
+            )
             self.wfile.write(body.encode("utf-8"))
 
         def _send_json(self, status_code: int, payload: dict):
@@ -504,8 +759,8 @@ def parse_initial_symbols(broker: str) -> list[str]:
 
 def run_signal_loop(state: BotState) -> None:
     print(
-        f"Starting signal-only monitor | broker={state.broker} | pairs={state.get_symbols()} | "
-        f"ADX>={state.adx_threshold} | quotex_gale={state.gale.enabled}",
+        f"Starting signal-only monitor | broker={state.broker} | tf={state.period_seconds}s | "
+        f"pairs={state.get_symbols()} | ADX>={state.adx_threshold} | quotex_gale={state.gale.enabled}",
         flush=True,
     )
 
@@ -524,7 +779,7 @@ def run_signal_loop(state: BotState) -> None:
                     with state.lock:
                         prev_ts = state.last_alerted_ts.get(sym)
                         if sig["timestamp"] != prev_ts:
-                            send_alert(broker=state.broker, symbol=sym, sig=sig, gale=state.gale)
+                            send_alert(broker=state.broker, symbol=sym, sig=sig, state=state)
                             state.last_alerted_ts[sym] = sig["timestamp"]
             except Exception as exc:
                 print(f"[ERROR] Cycle failed for {state.broker}/{sym}: {type(exc).__name__}: {exc}", flush=True)
@@ -539,14 +794,15 @@ def main() -> None:
     state = BotState(
         broker=chosen_broker,
         symbols=initial_symbols,
-        period_seconds=int(os.environ.get("TIMEFRAME_SEC", "60")),
+        period_seconds=int(os.environ.get("TIMEFRAME_SEC", "300" if chosen_broker == "quotex" else "60")),
         poll_interval=int(os.environ.get("POLL_INTERVAL", "30")),
         adx_threshold=float(os.environ.get("ADX_THRESHOLD", "24.0")),
         gale=GaleTracker(
             enabled=(chosen_broker == "quotex"),
             base_unit=float(os.environ.get("GALE_BASE_UNIT", "1.0")),
             multiplier=float(os.environ.get("GALE_MULTIPLIER", "2.0")),
-            max_steps=int(os.environ.get("GALE_MAX_STEPS", "2")),
+            max_steps=2,
+            step_interval_sec=300,
         ),
     )
 
