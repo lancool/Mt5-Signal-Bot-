@@ -331,8 +331,13 @@ def _telegram_api_call(method: str, params: dict) -> dict | None:
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
     payload = urllib.parse.urlencode(params).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
+
+    # Ensure socket timeout exceeds Telegram's long-poll `timeout` parameter
+    poll_timeout = int(params.get("timeout", 0))
+    http_timeout = max(15, poll_timeout + 5)
+
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=http_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         print(f"[WARN] Telegram API '{method}' failed: {exc}", flush=True)
@@ -436,7 +441,11 @@ def start_http_server(state: BotState) -> None:
             if parsed.path == "/gale":
                 outcome = (qs.get("outcome", [""])[0]).strip().upper()
                 with state.lock:
-                    info = state.gale.record_outcome(outcome) if outcome in {"WIN", "LOSS"} else state.gale.record_outcome(None)
+                    info = (
+                        state.gale.record_outcome(outcome)
+                        if outcome in {"WIN", "LOSS"}
+                        else state.gale.record_outcome(None)
+                    )
                     gale_info = {
                         "enabled": state.gale.enabled,
                         "step": state.gale.step_label(),
