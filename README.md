@@ -1,22 +1,16 @@
-# MT5 / Quotex Signal Bot
+# MT5 Signal Scanner
 
-The broker selector offers two **signal-only** candle sources:
-
-- **MT5** uses Twelve Data candles; it does not connect to a MetaTrader terminal.
-- **Quotex** uses `quotexpy` and the `QUOTEX_SSID` session value.
+A Telegram signal bot that scans Twelve Data candles and reports signals for the selected watchlist. It does not connect to a MetaTrader terminal or place trades.
 
 ## Render setup
 
-- **Build command:** `python -m pip install -r requirements.txt && python -c "from quotexpy import Quotex; print('quotexpy import OK')"`
+- **Build command:** `pip install -r requirements.txt`
 - **Start command:** `python -u app.py`
 - **Python version:** 3.12.7 (from `.python-version`)
 
-`setuptools` is included because a dependency used by `quotexpy` imports `distutils`, which Python 3.12 no longer includes.
+Set these environment variables in Render:
 
-Set these Render environment variables as needed:
+- `BOT_TOKEN`: Telegram bot token
+- `TWELVEDATA_API_KEY`: Twelve Data API key
 
-- `BROKER`: `mt5` or `quotex`; this selects the initial broker. The bot can also switch brokers in Telegram.
-- `TWELVEDATA_API_KEY`: required for the MT5 option.
-- `QUOTEX_SSID`: required for the Quotex option.
-
-For Twelve Data, use supported symbols such as `EUR/USD` or `EURUSD`; six-letter forex symbols without a slash are converted automatically. Quotex OTC symbols such as `EURUSD_otc` are not valid Twelve Data symbols. `SYMBOLS` can specify a comma-separated watchlist. The Twelve Data API plan applies per watched symbol and poll, so increase `POLL_INTERVAL` if you reach its request limit.
+Start the bot in Telegram with `/start`. The bot supports 5M, 15M, and 30M intervals. Add or remove watchlist symbols with `/addpair SYMBOL` and `/removepair SYMBOL`, or use the buttons. Symbols must be supported by Twelve Data; forex symbols such as `EURUSD` are normalized to `EUR/USD`.
