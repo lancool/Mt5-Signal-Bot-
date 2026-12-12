@@ -1,2 +1,28 @@
 # Mt5-Signal-Bot-
-Provides Live trading 💹 chart signals for mt5 and related platforms. 
+
+Provides live trading chart signals for MT5 and related platforms.
+
+## Run locally
+
+1. Install Python 3.12 and the dependencies:
+
+   ```sh
+   python -m pip install -r requirements.txt
+   ```
+
+2. Copy `.env.example` to `.env`, then add your Telegram bot token and Twelve Data API key:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+   Keep `.env` private; it is excluded from Git.
+
+3. Start the bot:
+
+   ```sh
+   python app.py
+   ```
+
+At startup, the bot checks the Telegram token with Telegram and the Twelve Data key
+with a minimal EUR/USD price request. It starts polling only when both checks pass.

@@ -1,15 +1,14 @@
 import asyncio
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
-import threading
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
+from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -20,8 +19,10 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-TWELVEDATA_API_KEY = os.environ["TWELVEDATA_API_KEY"].strip()
+load_dotenv(Path(__file__).with_name(".env"))
+
+BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
+TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
 
 HARARE_TZ = ZoneInfo("Africa/Harare")
 STATE_FILE = Path(__file__).with_name("mt5_state.json")
@@ -34,31 +35,43 @@ MT5_TIMEFRAMES = {
 }
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        body = b"OK"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+def validate_credentials() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing from .env or the environment.")
+    if not TWELVEDATA_API_KEY:
+        raise RuntimeError("TWELVEDATA_API_KEY is missing from .env or the environment.")
 
-    def do_HEAD(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", "2")
-        self.end_headers()
+    try:
+        telegram_response = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getMe",
+            timeout=10,
+        )
+        telegram_data = telegram_response.json()
+    except (requests.RequestException, ValueError):
+        raise RuntimeError("Could not validate the Telegram bot token.") from None
+    if (
+        not telegram_response.ok
+        or not isinstance(telegram_data, dict)
+        or not telegram_data.get("ok")
+    ):
+        raise RuntimeError("Telegram rejected the bot token.")
 
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    print(f"Health server listening on 0.0.0.0:{port}")
+    try:
+        twelvedata_response = requests.get(
+            "https://api.twelvedata.com/price",
+            params={"symbol": "EUR/USD", "apikey": TWELVEDATA_API_KEY},
+            timeout=15,
+        )
+        twelvedata_data = twelvedata_response.json()
+    except (requests.RequestException, ValueError):
+        raise RuntimeError("Could not validate the Twelve Data API key.") from None
+    if (
+        not twelvedata_response.ok
+        or not isinstance(twelvedata_data, dict)
+        or twelvedata_data.get("status") == "error"
+        or not twelvedata_data.get("price")
+    ):
+        raise RuntimeError("Twelve Data rejected the API key or the validation request.")
 
 
 def normalize_symbol(raw: str) -> str:
@@ -668,7 +681,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
-    start_health_server()
+    validate_credentials()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("addpair", addpair_cmd))
