@@ -17,6 +17,8 @@ Provides live trading chart signals for MT5 and related platforms.
    ```
 
    Keep `.env` private; it is excluded from Git.
+   The bot reads these credentials only from the `.env` file next to `app.py`;
+   process or hosting-platform environment variables are ignored.
 
 3. Start the bot. This installs any missing or updated packages from `requirements.txt`
    before launching:

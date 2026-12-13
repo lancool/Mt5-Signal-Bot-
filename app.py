@@ -2,13 +2,12 @@ import asyncio
 from datetime import datetime
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -19,10 +18,19 @@ from telegram.ext import (
     filters,
 )
 
-load_dotenv(Path(__file__).with_name(".env"))
+ENV_FILE = Path(__file__).with_name(".env")
 
-BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
-TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY", "").strip()
+
+def load_credentials(env_file: Path = ENV_FILE) -> tuple[str, str]:
+    credentials = dotenv_values(env_file)
+    bot_token = (
+        credentials.get("TELEGRAM_BOT_TOKEN") or credentials.get("BOT_TOKEN") or ""
+    ).strip()
+    api_key = (credentials.get("TWELVEDATA_API_KEY") or "").strip()
+    return bot_token, api_key
+
+
+BOT_TOKEN, TWELVEDATA_API_KEY = load_credentials()
 
 HARARE_TZ = ZoneInfo("Africa/Harare")
 STATE_FILE = Path(__file__).with_name("mt5_state.json")
@@ -37,9 +45,9 @@ MT5_TIMEFRAMES = {
 
 def validate_credentials() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing from .env or the environment.")
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing from the .env file.")
     if not TWELVEDATA_API_KEY:
-        raise RuntimeError("TWELVEDATA_API_KEY is missing from .env or the environment.")
+        raise RuntimeError("TWELVEDATA_API_KEY is missing from the .env file.")
 
     try:
         telegram_response = requests.get(

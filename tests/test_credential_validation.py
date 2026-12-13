@@ -1,7 +1,44 @@
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import app
+
+
+class CredentialLoadingTests(unittest.TestCase):
+    def test_reads_credentials_from_dotenv_instead_of_process_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_file = Path(temp_dir) / ".env"
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=file-token\nTWELVEDATA_API_KEY=file-api-key\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "process-token",
+                    "TWELVEDATA_API_KEY": "process-api-key",
+                },
+            ):
+                self.assertEqual(
+                    app.load_credentials(env_file),
+                    ("file-token", "file-api-key"),
+                )
+
+    def test_reads_legacy_bot_token_alias_from_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_file = Path(temp_dir) / ".env"
+            env_file.write_text(
+                "BOT_TOKEN=legacy-file-token\nTWELVEDATA_API_KEY=file-api-key\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                app.load_credentials(env_file),
+                ("legacy-file-token", "file-api-key"),
+            )
 
 
 class CredentialValidationTests(unittest.TestCase):
