@@ -17,11 +17,10 @@ Provides live trading chart signals for MT5 and related platforms.
    ```
 
    Keep `.env` private; it is excluded from Git.
-   The bot reads these credentials only from the `.env` file next to `app.py`;
+   The bot reads these credentials only from the `.env` file next to `bot.py`;
    process or hosting-platform environment variables are ignored.
 
-3. Start the bot. This installs any missing or updated packages from `requirements.txt`
-   before launching:
+3. Start the bot. This installs packages from `requirements.txt` before launching:
 
    ```sh
    python bot.py
@@ -30,4 +29,6 @@ Provides live trading chart signals for MT5 and related platforms.
 At startup, the bot checks the Telegram token with Telegram and the Twelve Data key
 with a minimal EUR/USD price request. It starts polling only when both checks pass.
 Use `python bot.py` as the host's startup command so dependencies are installed
-automatically. `python app.py` skips dependency installation.
+automatically. If Telegram returns `401 Unauthorized`, replace the token in `.env`
+with the current token from `@BotFather` (regenerate it there if revoked); the
+application cannot make an invalid or revoked token valid.
