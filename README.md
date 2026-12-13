@@ -18,11 +18,14 @@ Provides live trading chart signals for MT5 and related platforms.
 
    Keep `.env` private; it is excluded from Git.
 
-3. Start the bot:
+3. Start the bot. This installs any missing or updated packages from `requirements.txt`
+   before launching:
 
    ```sh
-   python app.py
+   python bot.py
    ```
 
 At startup, the bot checks the Telegram token with Telegram and the Twelve Data key
 with a minimal EUR/USD price request. It starts polling only when both checks pass.
+Use `python bot.py` as the host's startup command so dependencies are installed
+automatically. `python app.py` skips dependency installation.
